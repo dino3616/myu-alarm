@@ -18,6 +18,8 @@ android {
   namespace 'jp.dino3616.myualarm'
   defaultConfig {
     minSdkVersion 26
+    versionCode 1
+    versionName '0.2.0'
     buildConfigField 'String', 'STOP_SECRET', "\"${stopSecret}\""
   }
   buildFeatures {

@@ -1,7 +1,7 @@
 // Config plugin: injects the alarm permissions and native components
 // (full-screen RingActivity, foreground AlarmService, receivers)
 // into the generated AndroidManifest during `expo prebuild`.
-const { withAndroidManifest } = require("@expo/config-plugins");
+const { withAndroidManifest, withAppBuildGradle } = require("@expo/config-plugins");
 
 const PERMISSIONS = [
   "android.permission.POST_NOTIFICATIONS",
@@ -36,6 +36,16 @@ function ensureComponent(application, tag, name, attrs, intentFilter) {
 }
 
 function withMyuAlarm(config) {
+  // The native module requires API 26+ (VibrationEffect amplitudes,
+  // setPreferredDevice, notification channels), so raise the app minSdk.
+  config = withAppBuildGradle(config, (cfg) => {
+    cfg.modResults.contents = cfg.modResults.contents.replace(
+      /minSdkVersion\s+rootProject\.ext\.minSdkVersion/,
+      "minSdkVersion 26",
+    );
+    return cfg;
+  });
+
   return withAndroidManifest(config, (cfg) => {
     const manifest = cfg.modResults.manifest;
     for (const permission of PERMISSIONS) {

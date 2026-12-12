@@ -1,12 +1,29 @@
 {
   "build": {
     "development": {
-      "android": { "buildType": "apk" },
+      "android": {
+        "buildType": "apk"
+      },
       "developmentClient": true,
-      "distribution": "internal"
+      "distribution": "internal",
+      "bun": "1.4.4"
     },
-    "preview": { "android": { "buildType": "apk" }, "distribution": "internal" },
-    "production": { "android": { "buildType": "app-bundle" } }
+    "preview": {
+      "android": {
+        "buildType": "apk"
+      },
+      "distribution": "internal",
+      "bun": "1.4.4"
+    },
+    "production": {
+      "android": {
+        "buildType": "app-bundle"
+      },
+      "bun": "1.4.4"
+    }
   },
-  "cli": { "appVersionSource": "remote", "version": ">= 12.0.0" }
+  "cli": {
+    "appVersionSource": "remote",
+    "version": ">= 12.0.0"
+  }
 }

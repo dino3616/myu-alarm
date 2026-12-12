@@ -32,7 +32,7 @@ class RingActivity : Activity() {
         val sec = (System.currentTimeMillis() - start) / 1000
         elapsedView.text = "鳴動中 ${sec / 60}分${sec % 60}秒"
       }
-      sessionView.text = Prefs.session(this@RingActivity)
+      sessionView.text = AlarmStore.ringing(this@RingActivity)?.sessionId ?: ""
       handler.postDelayed(this, 1000)
     }
   }
@@ -58,7 +58,7 @@ class RingActivity : Activity() {
     root.addView(
       text("自撮りと下のセッションIDをみゅに送って。\n合格したら停止コードが返ってくる。", 16, Color.LTGRAY)
     )
-    sessionView = text(Prefs.session(this), 56, Color.rgb(255, 209, 102)).apply {
+    sessionView = text(AlarmStore.ringing(this)?.sessionId ?: "", 56, Color.rgb(255, 209, 102)).apply {
       setPadding(0, 48, 0, 8)
     }
     root.addView(sessionView)
@@ -78,7 +78,7 @@ class RingActivity : Activity() {
       textSize = 20f
       setOnClickListener {
         val input = codeInput.text.toString()
-        if (StopCode.verify(Prefs.session(this@RingActivity), input)) {
+        if (StopCode.verify(AlarmStore.ringing(this@RingActivity)?.sessionId, input)) {
           AlarmScheduler.proofStop(this@RingActivity)
           Toast.makeText(this@RingActivity, "合格。おはよう。", Toast.LENGTH_LONG).show()
           finish()

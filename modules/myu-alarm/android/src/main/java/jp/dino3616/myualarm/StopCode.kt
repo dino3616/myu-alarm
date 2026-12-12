@@ -42,6 +42,29 @@ object StopCode {
     }
   }
 
+  /** HMAC-SHA256 hex signature of an arbitrary payload (set commands). */
+  fun signPayload(payload: String): String {
+    val secret = BuildConfig.STOP_SECRET
+    if (secret.isEmpty()) return ""
+    return try {
+      val mac = Mac.getInstance("HmacSHA256")
+      mac.init(SecretKeySpec(secret.toByteArray(StandardCharsets.UTF_8), "HmacSHA256"))
+      mac.doFinal(payload.toByteArray(StandardCharsets.UTF_8))
+        .joinToString("") { "%02x".format(it) }
+    } catch (e: Exception) {
+      ""
+    }
+  }
+
+  fun verifyPayload(payload: String, sig: String?): Boolean {
+    if (sig.isNullOrEmpty()) return false
+    val expected = signPayload(payload)
+    if (expected.isEmpty() || expected.length != sig.length) return false
+    var diff = 0
+    for (i in expected.indices) diff = diff or (expected[i].code xor sig[i].code)
+    return diff == 0
+  }
+
   fun verify(sessionId: String?, input: String?): Boolean {
     if (sessionId.isNullOrEmpty() || input == null) return false
     return codeFor(sessionId) == input.trim()

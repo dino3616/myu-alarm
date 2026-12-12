@@ -12,6 +12,7 @@
 - 二度寝ガード（活動観測ベース）: 起床証明に合格した後、監視ウィンドウ（デフォルト60分）に入る。スマホが「電源が入っているだけ」でなく「実際に操作されている」（ロック解除、画面ONかつロック解除中）ことが観測されるたびに無活動タイマーをリセットし、無活動が閾値（デフォルト15分）続いたら二度寝の疑いとして再鳴動、新しいセッションIDで再証明を要求する。ウィンドウを活動ありで乗り切ったら起床完了。Mac側の活動はみゅ側チェックで見るため、アプリはスマホ活動のみ観測する。設定: 有効/無効、監視ウィンドウ（30/60/90/120分）、無活動閾値（5/10/15/20/30分）、確認方式（「起きてる」ボタンで解除 / 厳格=再証明のみ）。端末内監視（フォアグラウンドサービス＋正確アラームのバックストップ）なのでオフライン・スリープ中でも効く
   - デフォルト値の根拠: 睡眠慣性（sleep inertia）の研究では、起床後の認知・運動性能低下は大多数で15〜30分、主たる影響は起床後15〜60分、実験室の性能指標は約30分でベースライン回復、主観的覚醒は最大2時間まで改善が続く、睡眠不足時は45〜70分以上。監視ウィンドウ60分は主影響範囲の上限、無活動閾値15分はその入口に置いた。出典: Hilditch & McHill 2019, Nature and Science of Sleep（レビュー）/ CDC NIOSH
 - 遠隔停止: みゅが Expo Push の data に停止コード（HMAC署名済み）を含めて送ると、アプリがローカル検証して止まる。deep link `myualarm://stop?session=...&code=...` のタップ1回経路も併設。pushが届かなければ鳴り続ける（fail-safe）ため、ID表示＋手入力はフォールバックとして残る
+- 複数アラーム: アラームは複数持てる（各アラームが時刻・フェード・ガード設定・状態を持つ独立オブジェクト）。セットは「追加」が基本で既存を上書きしない。同一時刻に待機中があれば重複させず更新。鳴るのは常に1つで、鳴動中に他が到来したら鳴動待ち（証明直後に新セッションで鳴る）、監視中に他が到来したら監視を中断して鳴る。詳細は docs/design.md §9
 - リモートセット: deep link `myualarm://set?hour=8&minute=0&fade=30` で、みゅがアラーム時刻と設定をセットできる（パラメータ: hour/minute必須、fade/vibe/pattern/earphone/guard/window/inactive/confirm任意、妥当性検証付き）。注意: deep linkは他アプリからも送れるため、任意のアプリがアラームをセットできる点は仕様として受け入れる
 
 対象: Xiaomi 13T（HyperOS、Android 14/15想定）、minSdk 26。
@@ -121,3 +122,73 @@ app.json / eas.json         Expo / EAS設定
 vite.config.ts              vite-plus（Webプレビュー・check・test）
 metro.config.js             Metro（ネイティブバンドル）
 ```
+
+## 遠隔コマンド（Firebase不要・HTTPSロングポーリング）
+
+みゅが自律してアラームをセット／停止するための経路。Expo Push / FCM は使わない。
+
+- サーバー: `server/server.mjs`（Node標準ライブラリのみ、localhost:8787）
+  - `POST /sessions/:id/stop`（管理トークン）: 署名付き停止コマンド登録
+  - `GET /sessions/:id/command?wait=25`（デバイストークン）: 鳴動中ロングポーリング
+  - `POST /commands/set`（管理トークン）: HMAC署名付きセットコマンド登録
+  - `GET /commands/set?wait=25&since=<nonce>`（デバイストークン）: 常駐ポーリング
+  - ack エンドポイントあり。コマンドはHMAC署名で検証されるため、URLが漏れても
+    第三者はセットも停止もできない
+- みゅ側: `tools/send-stop.py <session>` / `tools/send-set.py <hour> <minute>`（追加）/
+  `tools/send-delete.py <hour> <minute> [--disable]`（削除/無効化）
+- コマンドはサーバー側でキュー化される（単一スロットではない）。2:00と2:30を
+  続けて送っても両方届き、アプリは適用後に即再ポーリングして消化する
+- アプリ側: 鳴動中は AlarmService が停止コマンドをロングポーリング。
+  常駐 ResidentService が1分に1回セットコマンドをポーリングする
+  （設定でOFF可能。常駐通知はAndroid必須のため控えめな文言）。
+  アプリウィンドウを閉じても（タスクキル含む）セット済みアラームは
+  正確アラーム＋フォアグラウンドサービスで鳴り、再起動後は BootReceiver が
+  アラームと常駐を復旧する。強制停止（Force Stop）だけはOS仕様で復旧できない。
+- Xiaomi対策: 自動起動を許可し、バッテリー最適化を除外すること
+  （アプリ内「権限チェック」から設定を開ける）。
+
+### 公開方法と現状（2026-12-13 デプロイ済み）
+
+**公開URL: https://myu-alarm.shio3616.workers.dev**（Cloudflare Workers、
+Worker名 `myu-alarm`）。実装は `server/worker.mjs`、状態保持は Durable
+Objects（単一 `Mailbox` インスタンス）。KVは結果整合性で最大60秒遅れる
+ため、鳴動中の停止コマンド配送には不向きで不採用。DOなら強整合かつ
+ロングポーリングのwaiterをコマンド到着と同時に起こせる。無料枠で十分
+（常駐ポーリング1回/分、鳴動中は25秒ロングポーリング）。
+`ADMIN_TOKEN` / `DEVICE_TOKEN` は Worker secret として登録済み
+（ローカル `server/.env` と同値）。`tools/send-set.py` /
+`tools/send-stop.py` は `.env` の `PUBLIC_URL` を叩く。
+注意: Cloudflareは一部のデフォルトライブラリUAを403（error 1010）で
+弾くため、ツールとアプリ双方で明示的な User-Agent を送る。
+
+接続用deep link（トークン含む）は `server/connect-link.txt`（chmod 600、
+gitignore対象）に保存。タップすれば自律セット／遠隔停止が有効になる。
+
+経緯: 当初はCloudflare Tunnelを試みたが、みゅのVMからは接続できない
+ことを確認済み:
+
+- VMの外向き通信はプロキシ経由のみ（直接接続は不可）
+- cloudflared のエッジ接続はポート7844（QUIC/http2）で、プロキシは
+  443以外のCONNECTを通さない（7844はタイムアウト）
+- quick tunnel の要求も `tls: first record does not look like a TLS handshake`
+  で失敗する（プロキシ認証を cloudflared が扱えず、平文応答をTLSと誤認）
+- Tailscale はクライアント専用で Funnel/Serve 不可
+
+ローカル版 `server/server.mjs`（localhost:8787）は開発・フォールバック用
+に残す。Workers版の再デプロイは `server/worker.mjs` を
+`PUT /accounts/:id/workers/scripts/myu-alarm`（multipart、metadataに
+DOバインディング＋secret＋`new_sqlite_classes` マイグレーション）で
+アップロードする。
+
+### 実機検証手順
+
+1. 新APKを上書きインストールし、権限チェックが全てOKか確認。
+   接続設定（サーバーURL/トークン）と既存アラームは保存される
+   （再接続リンクのタップは不要）。旧単一アラームは一覧に1件として移行される
+2. アプリウィンドウを閉じる（最近のアプリからスワイプで消す）
+3. みゅが `tools/send-set.py` で2分後と4分後の時刻を続けてセット
+4. 1分以内に両方ともアラーム一覧に現れ、順に鳴ることを確認
+   （1つ目を証明停止すると、監視中でも2つ目が時刻に鳴る）
+5. ベッド外写真を送り、みゅが `tools/send-stop.py <session>` で止める
+6. `tools/send-delete.py <hour> <minute>` で待機中アラームが消えることを確認
+7. 再起動後も常駐通知が戻り、セット済みアラームが全て鳴ることを確認

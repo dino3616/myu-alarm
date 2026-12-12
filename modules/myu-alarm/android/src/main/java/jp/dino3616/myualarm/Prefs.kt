@@ -21,6 +21,12 @@ object Prefs {
   const val KEY_GUARD_CONFIRM_MODE = "guard_confirm_mode"
   const val KEY_GUARD_WATCH_UNTIL = "guard_watch_until"
   const val KEY_GUARD_LAST_ACTIVITY = "guard_last_activity"
+  const val KEY_SERVER_URL = "server_url"
+  const val KEY_DEVICE_TOKEN = "device_token"
+  const val KEY_RESIDENT_ENABLED = "resident_enabled"
+  const val KEY_LAST_POLL_AT = "last_poll_at"
+  const val KEY_LAST_POLL_STATUS = "last_poll_status"
+  const val KEY_LAST_SET_NONCE = "last_set_nonce"
 
   fun get(c: Context): SharedPreferences = c.getSharedPreferences(NAME, Context.MODE_PRIVATE)
 
@@ -39,6 +45,12 @@ object Prefs {
   fun guardConfirmMode(c: Context): Int = get(c).getInt(KEY_GUARD_CONFIRM_MODE, 0)
   fun guardWatchUntil(c: Context): Long = get(c).getLong(KEY_GUARD_WATCH_UNTIL, 0L)
   fun guardLastActivity(c: Context): Long = get(c).getLong(KEY_GUARD_LAST_ACTIVITY, 0L)
+  fun serverUrl(c: Context): String = get(c).getString(KEY_SERVER_URL, "") ?: ""
+  fun deviceToken(c: Context): String = get(c).getString(KEY_DEVICE_TOKEN, "") ?: ""
+  fun residentEnabled(c: Context): Boolean = get(c).getBoolean(KEY_RESIDENT_ENABLED, true)
+  fun lastPollAt(c: Context): Long = get(c).getLong(KEY_LAST_POLL_AT, 0L)
+  fun lastPollStatus(c: Context): String = get(c).getString(KEY_LAST_POLL_STATUS, "") ?: ""
+  fun lastSetNonce(c: Context): String = get(c).getString(KEY_LAST_SET_NONCE, "") ?: ""
 
   fun put(c: Context, key: String, v: Int) = get(c).edit().putInt(key, v).apply()
   fun put(c: Context, key: String, v: Boolean) = get(c).edit().putBoolean(key, v).apply()

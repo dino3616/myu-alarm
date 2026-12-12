@@ -97,32 +97,36 @@ class GuardService : Service() {
   }
 
   private fun onActivity() {
-    Prefs.put(this, Prefs.KEY_GUARD_LAST_ACTIVITY, System.currentTimeMillis())
-    AlarmScheduler.scheduleGuardBackstop(this)
+    val alarms = AlarmStore.all(this)
+    val rec = alarms.firstOrNull { it.state == AlarmRecord.STATE_GUARDING } ?: return
+    rec.guardLastActivity = System.currentTimeMillis()
+    AlarmStore.save(this, alarms)
+    AlarmScheduler.scheduleGuardBackstop(this, rec)
   }
 
   /** Returns true while the watch should continue. */
   private fun check(): Boolean {
     val now = System.currentTimeMillis()
-    val watchUntil = Prefs.guardWatchUntil(this)
-    if (watchUntil == 0L) {
+    val alarms = AlarmStore.all(this)
+    val rec = alarms.firstOrNull { it.state == AlarmRecord.STATE_GUARDING }
+    if (rec == null) {
       stopSelf()
       return false
     }
     // Continued use (screen on, unlocked) counts as activity.
     if (isInteractive() && !isLocked()) {
-      Prefs.put(this, Prefs.KEY_GUARD_LAST_ACTIVITY, now)
+      rec.guardLastActivity = now
+      AlarmStore.save(this, alarms)
     }
-    if (now >= watchUntil) {
+    if (now >= rec.guardWatchUntil) {
       // Survived the window: wake-up complete.
       AlarmScheduler.confirmAwake(this)
       stopSelf()
       return false
     }
-    val last = Prefs.guardLastActivity(this)
-    val thresholdMs = Prefs.guardInactivityMin(this) * 60_000L
-    if (last > 0 && now - last >= thresholdMs) {
-      AlarmScheduler.fireGuard(this)
+    val thresholdMs = rec.guardInactivityMin * 60_000L
+    if (rec.guardLastActivity > 0 && now - rec.guardLastActivity >= thresholdMs) {
+      AlarmScheduler.fireGuard(this, rec.id)
       stopSelf()
       return false
     }

@@ -5,6 +5,8 @@ export interface RemoteSetCommand {
   hour: number;
   minute: number;
   patch: Partial<AlarmSettings>;
+  serverUrl?: string;
+  deviceToken?: string;
 }
 
 /**
@@ -52,7 +54,12 @@ export function parseRemoteSet(url: string): RemoteSetCommand | null {
   }
   const confirm = intParam(q, "confirm", 0, 1);
   if (confirm !== null) patch.guardConfirmMode = confirm as 0 | 1;
-  return { hour, minute, patch };
+  const server = q.get("server");
+  const token = q.get("token");
+  const cmd: RemoteSetCommand = { hour, minute, patch };
+  if (server && /^https:\/\//.test(server)) cmd.serverUrl = server;
+  if (token && /^[A-Za-z0-9_-]{8,128}$/.test(token)) cmd.deviceToken = token;
+  return cmd;
 }
 
 function intParam(q: URLSearchParams, name: string, min: number, max: number): number | null {

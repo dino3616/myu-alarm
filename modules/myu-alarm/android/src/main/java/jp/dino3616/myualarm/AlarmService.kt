@@ -30,6 +30,7 @@ class AlarmService : Service() {
   private val handler = Handler(Looper.getMainLooper())
   private var fadeStartMs = 0L
   private var ringing = false
+  @Volatile private var pollThread: Thread? = null
 
   override fun onBind(intent: Intent?): IBinder? = null
 
@@ -46,6 +47,7 @@ class AlarmService : Service() {
       startVibration()
       startSound()
       openRingScreen()
+      startStopPolling()
     }
     // If the system kills us while not proof-stopped, come back.
     return START_STICKY
@@ -156,7 +158,7 @@ class AlarmService : Service() {
     override fun run() {
       val p = player ?: return
       if (!ringing) return
-      val totalMs = max(1, Prefs.fadeSec(this@AlarmService)) * 1000L
+      val totalMs = max(1, AlarmStore.ringing(this@AlarmService)?.fadeSec ?: Prefs.fadeSec(this@AlarmService)) * 1000L
       val progress = min(1f, (System.currentTimeMillis() - fadeStartMs) / totalMs.toFloat())
       val v = max(0.01f, progress.toDouble().pow(1.5).toFloat()) // gentle start, firm finish
       try {
@@ -186,8 +188,35 @@ class AlarmService : Service() {
     }
   }
 
+  /** Long-poll みゅ's server for the signed stop command while ringing. */
+  private fun startStopPolling() {
+    if (pollThread?.isAlive == true) return
+    pollThread = Thread {
+      var backoffMs = 2_000L
+      while (ringing && AlarmStore.ringing(this) != null) {
+        val session = AlarmStore.ringing(this)?.sessionId ?: ""
+        val stopped = RemoteClient.pollStopOnce(this, session)
+        if (stopped) break
+        // pollStopOnce long-polls up to 25s on success; on failure it
+        // returns fast, so back off instead of hammering.
+        try {
+          Thread.sleep(backoffMs)
+        } catch (e: InterruptedException) {
+          break
+        }
+        backoffMs = minOf(backoffMs * 2, 30_000L)
+      }
+    }.apply {
+      isDaemon = true
+      name = "myu-stop-poll"
+      start()
+    }
+  }
+
   private fun stopRinging() {
     ringing = false
+    pollThread?.interrupt()
+    pollThread = null
     handler.removeCallbacks(fadeStep)
     player?.let {
       try {

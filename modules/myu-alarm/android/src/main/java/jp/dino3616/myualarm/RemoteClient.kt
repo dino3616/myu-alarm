@@ -1,0 +1,190 @@
+package jp.dino3616.myualarm
+
+import android.content.Context
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.Calendar
+
+/**
+ * HTTPS long-polling client for みゅ's remote commands. No Firebase.
+ *
+ * Transport: the app polls みゅ's self-hosted server (server/ in this repo)
+ * through whatever HTTPS tunnel fronts it. Commands are HMAC-signed with
+ * the stop secret, so the tunnel/URL leaking does not let a third party
+ * set or stop alarms. Network failure always fails safe: the alarm keeps
+ * ringing, and a set command is simply retried on the next poll.
+ */
+object RemoteClient {
+  private fun base(c: Context): String = Prefs.serverUrl(c).trimEnd('/')
+  private fun token(c: Context): String = Prefs.deviceToken(c)
+
+  fun isConfigured(c: Context): Boolean = base(c).startsWith("https://") && token(c).isNotEmpty()
+
+  private fun request(c: Context, method: String, path: String, body: String?): Pair<Int, String> {
+    val conn = URL(base(c) + path).openConnection() as HttpURLConnection
+    conn.requestMethod = method
+    conn.connectTimeout = 10_000
+    conn.readTimeout = 35_000
+    conn.setRequestProperty("Authorization", "Bearer ${token(c)}")
+    // Explicit UA: Cloudflare (workers.dev) blocks some default library UAs (error 1010).
+    conn.setRequestProperty("User-Agent", "myu-alarm/1.0 (Android)")
+    if (body != null) {
+      conn.doOutput = true
+      conn.setRequestProperty("Content-Type", "application/json")
+      conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+    }
+    val code = conn.responseCode
+    val text = try {
+      (if (code in 200..299) conn.inputStream else conn.errorStream)
+        ?.bufferedReader()?.readText() ?: ""
+    } catch (e: Exception) {
+      ""
+    }
+    conn.disconnect()
+    return code to text
+  }
+
+  private fun notePoll(c: Context, status: String) {
+    Prefs.put(c, Prefs.KEY_LAST_POLL_AT, System.currentTimeMillis())
+    Prefs.put(c, Prefs.KEY_LAST_POLL_STATUS, status)
+  }
+
+  /**
+   * One long-poll for a stop command for [session]. Returns true when a
+   * valid signed stop was received and applied (proof stop + ack).
+   */
+  fun pollStopOnce(c: Context, session: String): Boolean {
+    if (!isConfigured(c) || session.isEmpty()) return false
+    return try {
+      val (code, text) = request(c, "GET", "/sessions/$session/command?wait=25", null)
+      when (code) {
+        200 -> {
+          val json = JSONObject(text)
+          val cmdSession = json.optString("session")
+          val stopCode = json.optString("code")
+          if (cmdSession == session && StopCode.verify(session, stopCode)) {
+            notePoll(c, "stop received")
+            AlarmScheduler.proofStop(c)
+            runCatching { request(c, "POST", "/sessions/$session/ack", "{}") }
+            true
+          } else {
+            notePoll(c, "invalid stop command ignored")
+            false
+          }
+        }
+        204 -> {
+          notePoll(c, "polling (no command)")
+          false
+        }
+        else -> {
+          notePoll(c, "server error $code")
+          false
+        }
+      }
+    } catch (e: Exception) {
+      notePoll(c, "offline: ${e.javaClass.simpleName}")
+      false
+    }
+  }
+
+  /**
+   * One long-poll for a remote alarm command. Types:
+   *  - "set" (default): ADD an alarm (never overwrites others;
+   *    same time already waiting updates that alarm).
+   *  - "delete": remove waiting alarms at hour:minute.
+   *  - "disable": disable waiting alarms at hour:minute.
+   * Applies only when the HMAC signature verifies, the timestamp is
+   * fresh, and the nonce is new. Returns true when applied, so the
+   * resident service can immediately poll again and drain a queue
+   * of commands (e.g. みゅ setting 2:00 and 2:30 back to back).
+   */
+  fun pollSetOnce(c: Context): Boolean {
+    if (!isConfigured(c)) return false
+    return try {
+      val since = Prefs.lastSetNonce(c)
+      val (code, text) = request(c, "GET", "/commands/set?wait=25&since=$since", null)
+      when (code) {
+        200 -> {
+          val j = JSONObject(text)
+          val type = j.optString("type", "set")
+          val hour = j.getInt("hour")
+          val minute = j.getInt("minute")
+          val nonce = j.getString("nonce")
+          val ts = j.getLong("ts")
+          val sig = j.getString("sig")
+          val fresh = kotlin.math.abs(System.currentTimeMillis() - ts) < 10 * 60_000L
+          val timeLabel = "$hour:${minute.toString().padStart(2, '0')}"
+          val applied = when (type) {
+            "delete", "disable" -> {
+              val payload = "$type:$hour:$minute:$nonce:$ts"
+              if (!fresh || nonce == since || !StopCode.verifyPayload(payload, sig)) {
+                false
+              } else {
+                val n = if (type == "delete") {
+                  AlarmScheduler.deleteByTime(c, hour, minute)
+                } else {
+                  AlarmScheduler.disableByTime(c, hour, minute)
+                }
+                notePoll(c, "alarm $type by みゅ $timeLabel ($n)")
+                true
+              }
+            }
+            else -> {
+              val fade = j.optInt("fade", Prefs.fadeSec(c))
+              val guard = j.optInt("guard", if (Prefs.guardEnabled(c)) 1 else 0)
+              val window = j.optInt("window", Prefs.guardWindowMin(c))
+              val inactive = j.optInt("inactive", Prefs.guardInactivityMin(c))
+              val payload = "set:$hour:$minute:$fade:$guard:$window:$inactive:$nonce:$ts"
+              if (!fresh || nonce == since || !StopCode.verifyPayload(payload, sig)) {
+                false
+              } else {
+                // Per-alarm snapshot: do not mutate global defaults,
+                // so this set cannot change other alarms.
+                AlarmScheduler.addAlarm(
+                  c, hour, minute,
+                  fade.coerceIn(0, 3600), guard == 1,
+                  window.coerceIn(1, 480), inactive.coerceIn(1, 240),
+                  source = "remote",
+                )
+                notePoll(c, "alarm added by みゅ $timeLabel")
+                true
+              }
+            }
+          }
+          if (!applied) {
+            notePoll(c, "invalid command ignored")
+            return false
+          }
+          Prefs.put(c, Prefs.KEY_LAST_SET_NONCE, nonce)
+          runCatching { request(c, "POST", "/commands/set/ack", "{\"nonce\":\"$nonce\"}") }
+          true
+        }
+        204 -> {
+          notePoll(c, "polling (no command)")
+          false
+        }
+        else -> {
+          notePoll(c, "server error $code")
+          false
+        }
+      }
+    } catch (e: Exception) {
+      notePoll(c, "offline: ${e.javaClass.simpleName}")
+      false
+    }
+  }
+
+  fun nextTrigger(hour: Int, minute: Int): Long {
+    val cal = Calendar.getInstance().apply {
+      set(Calendar.HOUR_OF_DAY, hour.coerceIn(0, 23))
+      set(Calendar.MINUTE, minute.coerceIn(0, 59))
+      set(Calendar.SECOND, 0)
+      set(Calendar.MILLISECOND, 0)
+    }
+    if (cal.timeInMillis <= System.currentTimeMillis()) {
+      cal.add(Calendar.DAY_OF_YEAR, 1)
+    }
+    return cal.timeInMillis
+  }
+}

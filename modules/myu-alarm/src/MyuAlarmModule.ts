@@ -11,6 +11,34 @@ export interface AlarmState {
   guardLastActivityMillis: number;
 }
 
+export type AlarmStateName = "waiting" | "queued" | "ringing" | "guarding" | "done";
+
+/** One Alarm object. Multiple can exist; each has its own state. */
+export interface AlarmRecord {
+  id: string;
+  hour: number;
+  minute: number;
+  triggerAtMillis: number;
+  fadeSec: number;
+  guardEnabled: boolean;
+  guardWindowMin: number;
+  guardInactivityMin: number;
+  enabled: boolean;
+  state: AlarmStateName;
+  sessionId: string;
+  source: string;
+}
+
+export interface AddAlarmConfig {
+  hour: number;
+  minute: number;
+  fadeSec?: number;
+  guardEnabled?: boolean;
+  guardWindowMin?: number;
+  guardInactivityMin?: number;
+  source?: string;
+}
+
 export interface PermissionState {
   notifications: boolean;
   exactAlarm: boolean;
@@ -18,16 +46,31 @@ export interface PermissionState {
   batteryOptimizationIgnored: boolean;
 }
 
+export interface RemoteConfig {
+  serverUrl: string;
+  deviceToken: string;
+  residentEnabled: boolean;
+  lastPollAtMillis: number;
+  lastPollStatus: string;
+}
+
 interface MyuAlarmNativeModule {
   getSettings(): AlarmSettings;
   setSettings(settings: AlarmSettings): void;
   getState(): AlarmState;
   getPermissions(): PermissionState;
+  getAlarms(): AlarmRecord[];
+  addAlarm(cfg: AddAlarmConfig): string;
+  deleteAlarm(id: string): boolean;
+  setAlarmEnabled(id: string, enabled: boolean): boolean;
   scheduleAlarm(triggerAtMillis: number): void;
   scheduleTest(): void;
   cancelAlarm(): void;
   verifyAndStop(code: string): boolean;
   confirmAwake(): void;
+  getRemoteConfig(): RemoteConfig;
+  setRemoteConfig(cfg: Partial<RemoteConfig>): void;
+  startResident(): void;
   emergencyStop(): void;
   openNotificationSettings(): void;
   openExactAlarmSettings(): void;

@@ -28,3 +28,17 @@ build/
 .DS_Store
 *.log
 push-token.txt
+google-services.json
+*-service-account*.json
+*firebase-adminsdk*.json
+
+# Remote-command server local state
+server/.env
+server/state.json
+server/*.log
+server/*.pid
+server/public-url.txt
+
+server/connect-link.txt
+
+connect-widget.html

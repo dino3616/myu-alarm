@@ -1,4 +1,3 @@
-import Constants from "expo-constants";
 import * as Notifications from "expo-notifications";
 import { useCallback, useEffect, useState } from "react";
 import { Alert, Linking, ScrollView, Switch, Text, TextInput, View } from "react-native";
@@ -6,7 +5,7 @@ import { Alert, Linking, ScrollView, Switch, Text, TextInput, View } from "react
 import "./global.css";
 import { Button, Card, Chip, ChipRow, Note, SectionTitle } from "./components/ui";
 import MyuAlarm, { isNativeAvailable } from "./modules/myu-alarm";
-import type { AlarmState, PermissionState } from "./modules/myu-alarm";
+import type { AlarmRecord, AlarmState, PermissionState } from "./modules/myu-alarm";
 import {
   clampSettings,
   DEFAULT_SETTINGS,
@@ -17,6 +16,7 @@ import {
   nextTriggerMillis,
 } from "./src/alarmSettings";
 import type { AlarmSettings, VibPattern } from "./src/alarmSettings";
+import { ALARM_STATE_LABELS, alarmTimeLabel, sortAlarms } from "./src/alarms";
 import { parseRemoteSet, parseRemoteStop } from "./src/deepLink";
 
 const PATTERN_LABELS = ["一定", "短いパルス", "強弱の波"] as const;
@@ -54,6 +54,7 @@ export default function App() {
     MyuAlarm ? clampSettings(MyuAlarm.getSettings()) : DEFAULT_SETTINGS,
   );
   const [state, setState] = useState<AlarmState | null>(() => MyuAlarm?.getState() ?? null);
+  const [alarms, setAlarms] = useState<AlarmRecord[]>(() => MyuAlarm?.getAlarms() ?? []);
   const [perms, setPerms] = useState<PermissionState | null>(
     () => MyuAlarm?.getPermissions() ?? null,
   );
@@ -61,12 +62,25 @@ export default function App() {
   const [minute, setMinute] = useState("30");
   const [stopCode, setStopCode] = useState("");
   const [now, setNow] = useState(() => Date.now());
-  const [pushToken, setPushToken] = useState<string>("");
+  const [remote, setRemote] = useState(() =>
+    MyuAlarm
+      ? MyuAlarm.getRemoteConfig()
+      : {
+          serverUrl: "",
+          deviceToken: "",
+          residentEnabled: true,
+          lastPollAtMillis: 0,
+          lastPollStatus: "",
+        },
+  );
+  const [serverUrlInput, setServerUrlInput] = useState(remote.serverUrl);
+  const [deviceTokenInput, setDeviceTokenInput] = useState(remote.deviceToken);
 
   const refresh = useCallback(() => {
     if (!MyuAlarm) return;
     setSettings(clampSettings(MyuAlarm.getSettings()));
     setState(MyuAlarm.getState());
+    setAlarms(MyuAlarm.getAlarms());
     setPerms(MyuAlarm.getPermissions());
   }, []);
 
@@ -76,6 +90,8 @@ export default function App() {
     if (!native) return;
     const timer = setInterval(() => {
       setState(native.getState());
+      setAlarms(native.getAlarms());
+      setRemote(native.getRemoteConfig());
       setNow(Date.now());
     }, 2000);
     return () => clearInterval(timer);
@@ -94,22 +110,11 @@ export default function App() {
     [refresh],
   );
 
-  // Push token (みゅに渡す) と遠隔停止pushの受信。
+  // Resident polling (みゅが自律セット) + optional push stop listener.
+  // Main remote path is HTTPS long-polling in native code; push is a
+  // future option and its token is no longer fetched/displayed.
   useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const perm = await Notifications.requestPermissionsAsync();
-        if (!perm.granted) return;
-        const projectId = Constants.expoConfig?.extra?.eas?.projectId as string | undefined;
-        const token = await Notifications.getExpoPushTokenAsync(
-          projectId ? { projectId } : undefined,
-        );
-        if (!cancelled) setPushToken(token.data);
-      } catch {
-        // Token unavailable (e.g. FCM not configured): deep link stop still works.
-      }
-    })();
+    MyuAlarm?.startResident();
     const onData = (data: Record<string, unknown> | undefined) => {
       if (
         data?.type === "stop" &&
@@ -126,7 +131,6 @@ export default function App() {
       onData(r.notification.request.content.data as Record<string, unknown>),
     );
     return () => {
-      cancelled = true;
       received.remove();
       responded.remove();
     };
@@ -143,17 +147,35 @@ export default function App() {
       }
       const cmd = parseRemoteSet(url);
       if (!cmd) return;
+      if (cmd.serverUrl || cmd.deviceToken) {
+        MyuAlarm.setRemoteConfig({
+          serverUrl: cmd.serverUrl ?? MyuAlarm.getRemoteConfig().serverUrl,
+          deviceToken: cmd.deviceToken ?? MyuAlarm.getRemoteConfig().deviceToken,
+        });
+        setRemote(MyuAlarm.getRemoteConfig());
+        setServerUrlInput(MyuAlarm.getRemoteConfig().serverUrl);
+        setDeviceTokenInput(MyuAlarm.getRemoteConfig().deviceToken);
+        MyuAlarm.startResident();
+      }
       setHour(String(cmd.hour));
       setMinute(String(cmd.minute).padStart(2, "0"));
-      if (Object.keys(cmd.patch).length > 0) {
-        const next = clampSettings({ ...clampSettings(MyuAlarm.getSettings()), ...cmd.patch });
-        setSettings(next);
-        MyuAlarm.setSettings(next);
-      }
+      // fade/guard in the link apply to THIS alarm only; vibe/earphone
+      // remain global settings. Adding never overwrites other alarms.
+      const merged = clampSettings({ ...clampSettings(MyuAlarm.getSettings()), ...cmd.patch });
+      MyuAlarm.setSettings(merged);
+      setSettings(merged);
+      MyuAlarm.addAlarm({
+        hour: cmd.hour,
+        minute: cmd.minute,
+        fadeSec: merged.fadeSec,
+        guardEnabled: merged.guardEnabled,
+        guardWindowMin: merged.guardWindowMin,
+        guardInactivityMin: merged.guardInactivityMin,
+        source: "deep-link",
+      });
       const at = nextTriggerMillis(cmd.hour, cmd.minute);
-      MyuAlarm.scheduleAlarm(at);
       refresh();
-      Alert.alert("リモートセット", `次回アラーム: ${formatDateTime(at)}`);
+      Alert.alert("アラームを追加", `${formatDateTime(at)} に追加した（既存はそのまま）`);
     };
     Linking.getInitialURL()
       .then(handle)
@@ -185,10 +207,18 @@ export default function App() {
     const h = Math.max(0, Math.min(23, Number.parseInt(hour, 10) || 0));
     const m = Math.max(0, Math.min(59, Number.parseInt(minute, 10) || 0));
     const at = nextTriggerMillis(h, m);
-    MyuAlarm.scheduleAlarm(at);
+    MyuAlarm.addAlarm({
+      hour: h,
+      minute: m,
+      fadeSec: settings.fadeSec,
+      guardEnabled: settings.guardEnabled,
+      guardWindowMin: settings.guardWindowMin,
+      guardInactivityMin: settings.guardInactivityMin,
+      source: "manual",
+    });
     refresh();
-    Alert.alert("セットした", `次回アラーム: ${formatDateTime(at)}`);
-  }, [hour, minute, refresh, requireNative]);
+    Alert.alert("アラームを追加", `${formatDateTime(at)} に追加した`);
+  }, [hour, minute, refresh, requireNative, settings]);
 
   const phase = phaseOf(state, now);
   const meta = PHASE_META[phase];
@@ -267,7 +297,12 @@ export default function App() {
           </>
         ) : null}
         {phase === "waiting" && state ? (
-          <Note>次回アラーム: {formatDateTime(state.nextAlarmMillis)}</Note>
+          <Note>
+            次のアラーム: {formatDateTime(state.nextAlarmMillis)}
+            {alarms.filter((a) => a.enabled && a.state === "waiting").length > 1
+              ? `（ほか ${alarms.filter((a) => a.enabled && a.state === "waiting").length - 1} 件待機中）`
+              : ""}
+          </Note>
         ) : null}
         {phase === "idle" ? <Note>起床時刻をセットするか、みゅに任せて。</Note> : null}
         {permsMissing ? (
@@ -277,8 +312,49 @@ export default function App() {
         ) : null}
       </Card>
 
-      {/* Alarm オブジェクト */}
+      {/* Alarm オブジェクト（複数） */}
       <SectionTitle>アラーム</SectionTitle>
+      {alarms.length === 0 ? <Note>アラームはまだない。下で追加するか、みゅに任せて。</Note> : null}
+      {sortAlarms(alarms).map((a) => (
+        <Card key={a.id}>
+          <View className="flex-row items-center justify-between">
+            <Text
+              className={`text-[36px] font-bold ${a.enabled ? "text-white" : "text-[#666666]"}`}
+            >
+              {alarmTimeLabel(a)}
+            </Text>
+            {a.state === "waiting" ? (
+              <Switch
+                value={a.enabled}
+                onValueChange={(v) => {
+                  MyuAlarm?.setAlarmEnabled(a.id, v);
+                  refresh();
+                }}
+              />
+            ) : null}
+          </View>
+          <Note>
+            {ALARM_STATE_LABELS[a.state]}
+            {a.state === "waiting" ? ` ・ 次回 ${formatDateTime(a.triggerAtMillis)}` : ""}
+            {` ・ フェード${a.fadeSec}秒`}
+            {a.guardEnabled
+              ? ` ・ ガード${a.guardWindowMin}分/${a.guardInactivityMin}分`
+              : " ・ ガードなし"}
+            {a.source === "remote" ? " ・ みゅがセット" : ""}
+          </Note>
+          {a.state !== "ringing" ? (
+            <Button
+              label="このアラームを削除"
+              variant="danger"
+              onPress={() => {
+                MyuAlarm?.deleteAlarm(a.id);
+                refresh();
+              }}
+            />
+          ) : null}
+        </Card>
+      ))}
+      <Note>新しいアラームを追加（既存のアラームはそのまま残る）</Note>
       <View className="flex-row items-center gap-2">
         <TextInput
           className="w-[84px] rounded-xl bg-[#222222] py-2 text-center text-4xl text-white"
@@ -296,7 +372,7 @@ export default function App() {
           onChangeText={setMinute}
         />
       </View>
-      <Button label="この時刻にセット" variant="primary" onPress={schedule} />
+      <Button label="この時刻にアラームを追加" variant="primary" onPress={schedule} />
       <Button
         label="1分後にテスト鳴動"
         onPress={() => {
@@ -304,14 +380,6 @@ export default function App() {
             MyuAlarm?.scheduleTest();
             refresh();
           }
-        }}
-      />
-      <Button
-        label="アラーム取消"
-        variant="danger"
-        onPress={() => {
-          MyuAlarm?.cancelAlarm();
-          refresh();
         }}
       />
 
@@ -415,14 +483,64 @@ export default function App() {
         />
       </ChipRow>
 
-      {/* 遠隔停止のセットアップ */}
+      {/* みゅとの接続: HTTPSロングポーリング（Firebase不要） */}
       <SectionTitle>みゅとの接続</SectionTitle>
       <Note>
-        遠隔停止pushを受け取るためのトークン。初回にこの値をみゅに渡すと、写真判定後にみゅが遠隔で止められる。
+        みゅのサーバーをポーリングして、セットと停止のコマンドを受け取る。コマンドは署名付きなので、URLが漏れても第三者はセットも停止もできない。
       </Note>
-      <Text selectable className="rounded-xl bg-[#222222] p-3 text-[13px] text-myu">
-        {pushToken || "取得中…（取れない場合はdeep link停止が使える）"}
-      </Text>
+      <Note>
+        {remote.serverUrl
+          ? `接続先: ${remote.serverUrl}\n最終ポーリング: ${
+              remote.lastPollAtMillis ? formatDateTime(remote.lastPollAtMillis) : "まだ"
+            } ${remote.lastPollStatus}`
+          : "未接続。みゅから接続用リンクをもらうか、下にURLとトークンを入れて。"}
+      </Note>
+      <TextInput
+        className="mt-2 rounded-xl bg-[#222222] p-3 text-[13px] text-white"
+        autoCapitalize="none"
+        autoCorrect={false}
+        placeholder="サーバーURL (https://…)"
+        placeholderTextColor="#777777"
+        value={serverUrlInput}
+        onChangeText={setServerUrlInput}
+      />
+      <TextInput
+        className="mt-2 rounded-xl bg-[#222222] p-3 text-[13px] text-white"
+        autoCapitalize="none"
+        autoCorrect={false}
+        placeholder="デバイストークン"
+        placeholderTextColor="#777777"
+        value={deviceTokenInput}
+        onChangeText={setDeviceTokenInput}
+      />
+      <Button
+        label="接続設定を保存"
+        variant="primary"
+        onPress={() => {
+          MyuAlarm?.setRemoteConfig({
+            serverUrl: serverUrlInput.trim(),
+            deviceToken: deviceTokenInput.trim(),
+          });
+          MyuAlarm?.startResident();
+          if (MyuAlarm) setRemote(MyuAlarm.getRemoteConfig());
+          Alert.alert("保存した", "ポーリングを開始するよ。");
+        }}
+      />
+      <View className="mt-4 flex-row items-center justify-between">
+        <Text className="flex-1 pr-3 text-[15px] text-[#eeeeee]">
+          常駐ポーリング（閉じていてもみゅがセットできる）
+        </Text>
+        <Switch
+          value={remote.residentEnabled}
+          onValueChange={(v) => {
+            MyuAlarm?.setRemoteConfig({ residentEnabled: v });
+            if (MyuAlarm) setRemote(MyuAlarm.getRemoteConfig());
+          }}
+        />
+      </View>
+      <Note>
+        常駐は1分に1回だけ通信する。電池が気になる場合はOFFにできる（その場合みゅの自律セットはできない）。Xiaomiでは自動起動を許可し、バッテリー最適化を除外して。
+      </Note>
 
       {/* Permission オブジェクト */}
       <SectionTitle>権限チェック</SectionTitle>

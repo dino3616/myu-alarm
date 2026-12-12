@@ -13,8 +13,11 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
+import jp.dino3616.myualarm.AlarmRecord
 import jp.dino3616.myualarm.AlarmScheduler
+import jp.dino3616.myualarm.AlarmStore
 import jp.dino3616.myualarm.Prefs
+import jp.dino3616.myualarm.ResidentService
 import jp.dino3616.myualarm.StopCode
 
 class MyuAlarmModule : Module() {
@@ -65,14 +68,59 @@ class MyuAlarmModule : Module() {
     }
 
     Function("getState") {
+      val ringing = AlarmStore.ringing(context)
+      val guarding = AlarmStore.guarding(context)
       mapOf(
-        "nextAlarmMillis" to Prefs.nextAlarm(context),
-        "sessionId" to Prefs.session(context),
-        "stopped" to Prefs.stopped(context),
-        "ringing" to (!Prefs.stopped(context) && Prefs.session(context).isNotEmpty()),
-        "guardWatchUntilMillis" to Prefs.guardWatchUntil(context),
-        "guardLastActivityMillis" to Prefs.guardLastActivity(context),
+        "nextAlarmMillis" to (AlarmStore.nextWaiting(context)?.triggerAt ?: 0L),
+        "sessionId" to (ringing?.sessionId ?: ""),
+        "stopped" to (ringing == null),
+        "ringing" to (ringing != null),
+        "guardWatchUntilMillis" to (guarding?.guardWatchUntil ?: 0L),
+        "guardLastActivityMillis" to (guarding?.guardLastActivity ?: 0L),
       )
+    }
+
+    Function("getAlarms") {
+      AlarmStore.all(context)
+        .sortedWith(compareBy({ it.state == AlarmRecord.STATE_DONE }, { it.triggerAt }))
+        .map { rec ->
+          mapOf(
+            "id" to rec.id,
+            "hour" to rec.hour,
+            "minute" to rec.minute,
+            "triggerAtMillis" to rec.triggerAt,
+            "fadeSec" to rec.fadeSec,
+            "guardEnabled" to rec.guardEnabled,
+            "guardWindowMin" to rec.guardWindowMin,
+            "guardInactivityMin" to rec.guardInactivityMin,
+            "enabled" to rec.enabled,
+            "state" to rec.state,
+            "sessionId" to rec.sessionId,
+            "source" to rec.source,
+          )
+        }
+    }
+
+    Function("addAlarm") { cfg: Map<String, Any> ->
+      val hour = (cfg["hour"] as? Number)?.toInt() ?: 0
+      val minute = (cfg["minute"] as? Number)?.toInt() ?: 0
+      val rec = AlarmScheduler.addAlarm(
+        context, hour, minute,
+        (cfg["fadeSec"] as? Number)?.toInt() ?: Prefs.fadeSec(context),
+        (cfg["guardEnabled"] as? Boolean) ?: Prefs.guardEnabled(context),
+        (cfg["guardWindowMin"] as? Number)?.toInt() ?: Prefs.guardWindowMin(context),
+        (cfg["guardInactivityMin"] as? Number)?.toInt() ?: Prefs.guardInactivityMin(context),
+        (cfg["source"] as? String) ?: "manual",
+      )
+      rec.id
+    }
+
+    Function("deleteAlarm") { id: String ->
+      AlarmScheduler.deleteAlarm(context, id)
+    }
+
+    Function("setAlarmEnabled") { id: String, enabled: Boolean ->
+      AlarmScheduler.setEnabled(context, id, enabled)
     }
 
     Function("getPermissions") {
@@ -103,9 +151,34 @@ class MyuAlarmModule : Module() {
     }
 
     Function("verifyAndStop") { code: String ->
-      val ok = StopCode.verify(Prefs.session(context), code)
+      val ok = StopCode.verify(AlarmStore.ringing(context)?.sessionId, code)
       if (ok) AlarmScheduler.proofStop(context)
       ok
+    }
+
+    Function("getRemoteConfig") {
+      mapOf(
+        "serverUrl" to Prefs.serverUrl(context),
+        "deviceToken" to Prefs.deviceToken(context),
+        "residentEnabled" to Prefs.residentEnabled(context),
+        "lastPollAtMillis" to Prefs.lastPollAt(context),
+        "lastPollStatus" to Prefs.lastPollStatus(context),
+      )
+    }
+
+    Function("setRemoteConfig") { cfg: Map<String, Any> ->
+      (cfg["serverUrl"] as? String)?.let { Prefs.put(context, Prefs.KEY_SERVER_URL, it.trim()) }
+      (cfg["deviceToken"] as? String)?.let { Prefs.put(context, Prefs.KEY_DEVICE_TOKEN, it.trim()) }
+      (cfg["residentEnabled"] as? Boolean)?.let {
+        Prefs.put(context, Prefs.KEY_RESIDENT_ENABLED, it)
+        if (it) ResidentService.start(context) else ResidentService.stop(context)
+      }
+    }
+
+    Function("startResident") {
+      // Also re-arms all alarms (migration after reinstall, etc.).
+      AlarmScheduler.rescheduleAll(context)
+      ResidentService.start(context)
     }
 
     Function("confirmAwake") {

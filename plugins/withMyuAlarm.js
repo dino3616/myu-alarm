@@ -15,6 +15,7 @@ const PERMISSIONS = [
   "android.permission.WAKE_LOCK",
   "android.permission.RECEIVE_BOOT_COMPLETED",
   "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+  "android.permission.INTERNET",
 ];
 
 function ensurePermission(manifest, name) {
@@ -92,6 +93,29 @@ function withMyuAlarm(config) {
       !application.service.some((c) => c.$?.["android:name"] === guardService.$["android:name"])
     ) {
       application.service.push(guardService);
+    }
+
+    // Resident service: low-frequency polling so みゅ can set alarms
+    // while the app window is closed.
+    const residentService = {
+      $: {
+        "android:name": "jp.dino3616.myualarm.ResidentService",
+        "android:exported": "false",
+        "android:foregroundServiceType": "specialUse",
+      },
+      property: [
+        {
+          $: {
+            "android:name": "android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE",
+            "android:value": "remote_alarm_set_polling",
+          },
+        },
+      ],
+    };
+    if (
+      !application.service.some((c) => c.$?.["android:name"] === residentService.$["android:name"])
+    ) {
+      application.service.push(residentService);
     }
 
     ensureComponent(application, "receiver", "jp.dino3616.myualarm.AlarmReceiver", {

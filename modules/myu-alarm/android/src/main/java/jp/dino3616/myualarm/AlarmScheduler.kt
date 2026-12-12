@@ -4,21 +4,47 @@ import android.app.AlarmManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 
+/**
+ * Scheduling for multiple independent alarms.
+ *
+ * Conflict rules (also in docs/design.md §9):
+ * - Only one alarm rings at a time (one service, one proof session).
+ *   An alarm that comes due while another is ringing becomes
+ *   `queued`; the moment the ringing one is proof-stopped, the
+ *   queued one rings immediately with a fresh session (its proof is
+ *   not waived by the previous one).
+ * - An alarm that comes due during another alarm's guard watch
+ *   interrupts the guard and rings. The interrupted guard is
+ *   complete (the user is being woken again anyway); the new
+ *   alarm's own guard applies after its proof.
+ * - Adding an alarm for a time that already has an enabled waiting
+ *   alarm updates that alarm's fade/guard instead of duplicating.
+ * - Fail-safe unchanged: backups/chase per ringing alarm never run
+ *   out until proof stop.
+ */
 object AlarmScheduler {
   const val ACTION_MAIN = "jp.dino3616.myualarm.MAIN"
   const val ACTION_BACKUP = "jp.dino3616.myualarm.BACKUP"
   const val ACTION_GUARD = "jp.dino3616.myualarm.GUARD"
+  const val EXTRA_ALARM_ID = "alarm_id"
 
-  private const val RC_MAIN = 100
-  private val RC_BACKUPS = intArrayOf(101, 102, 103)
-  private const val RC_GUARD = 110
+  private const val SLOT_MAIN = 0
+  private const val SLOT_BACKUP_BASE = 1 // 1,2,3
+  private const val SLOT_GUARD = 4
 
-  private fun pending(c: Context, action: String, rc: Int): PendingIntent {
-    val i = Intent(c, AlarmReceiver::class.java).setAction(action)
+  private fun requestCode(alarmId: String, slot: Int): Int =
+    ((alarmId.hashCode() and 0x1fffffff) shl 3) or slot
+
+  private fun pending(c: Context, action: String, alarmId: String, slot: Int): PendingIntent {
+    val i = Intent(c, AlarmReceiver::class.java)
+      .setAction(action)
+      .setData(Uri.parse("myualarm://alarm/$alarmId/$slot"))
+      .putExtra(EXTRA_ALARM_ID, alarmId)
     return PendingIntent.getBroadcast(
-      c, rc, i,
+      c, requestCode(alarmId, slot), i,
       PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
     )
   }
@@ -29,14 +55,72 @@ object AlarmScheduler {
     return am.canScheduleExactAlarms()
   }
 
-  /** Schedule the main wake-up alarm. Clears any previous session/stopped state. */
-  fun scheduleMain(c: Context, triggerAtMillis: Long) {
+  fun addAlarm(
+    c: Context,
+    hour: Int,
+    minute: Int,
+    fadeSec: Int,
+    guardEnabled: Boolean,
+    guardWindowMin: Int,
+    guardInactivityMin: Int,
+    source: String,
+  ): AlarmRecord {
+    val alarms = AlarmStore.all(c)
+    val existing = alarms.firstOrNull {
+      it.enabled && it.state == AlarmRecord.STATE_WAITING &&
+        it.hour == hour && it.minute == minute
+    }
+    if (existing != null) {
+      existing.fadeSec = fadeSec
+      existing.guardEnabled = guardEnabled
+      existing.guardWindowMin = guardWindowMin
+      existing.guardInactivityMin = guardInactivityMin
+      existing.triggerAt = RemoteClient.nextTrigger(hour, minute)
+      existing.source = source
+      AlarmStore.save(c, alarms)
+      scheduleRecord(c, existing)
+      return existing
+    }
+    val rec = AlarmRecord(
+      id = AlarmStore.newId(),
+      hour = hour,
+      minute = minute,
+      triggerAt = RemoteClient.nextTrigger(hour, minute),
+      fadeSec = fadeSec,
+      guardEnabled = guardEnabled,
+      guardWindowMin = guardWindowMin,
+      guardInactivityMin = guardInactivityMin,
+      source = source,
+    )
+    alarms.add(rec)
+    AlarmStore.save(c, alarms)
+    scheduleRecord(c, rec)
+    return rec
+  }
+
+  fun addAlarmAt(c: Context, triggerAtMillis: Long, source: String): AlarmRecord {
+    val alarms = AlarmStore.all(c)
+    val cal = java.util.Calendar.getInstance().apply { timeInMillis = triggerAtMillis }
+    val rec = AlarmRecord(
+      id = AlarmStore.newId(),
+      hour = cal.get(java.util.Calendar.HOUR_OF_DAY),
+      minute = cal.get(java.util.Calendar.MINUTE),
+      triggerAt = triggerAtMillis,
+      fadeSec = Prefs.fadeSec(c),
+      guardEnabled = Prefs.guardEnabled(c),
+      guardWindowMin = Prefs.guardWindowMin(c),
+      guardInactivityMin = Prefs.guardInactivityMin(c),
+      source = source,
+    )
+    alarms.add(rec)
+    AlarmStore.save(c, alarms)
+    scheduleRecord(c, rec)
+    return rec
+  }
+
+  fun scheduleRecord(c: Context, rec: AlarmRecord) {
+    if (!rec.enabled || rec.state != AlarmRecord.STATE_WAITING) return
     val am = c.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-    cancelBackups(c)
-    confirmAwake(c)
-    Prefs.put(c, Prefs.KEY_NEXT_ALARM, triggerAtMillis)
-    Prefs.put(c, Prefs.KEY_SESSION, "")
-    Prefs.put(c, Prefs.KEY_STOPPED, false)
     val show = c.packageManager.getLaunchIntentForPackage(c.packageName)
     val showPi = PendingIntent.getActivity(
       c, 0, show,
@@ -44,119 +128,294 @@ object AlarmScheduler {
     )
     try {
       am.setAlarmClock(
-        AlarmManager.AlarmClockInfo(triggerAtMillis, showPi),
-        pending(c, ACTION_MAIN, RC_MAIN)
+        AlarmManager.AlarmClockInfo(rec.triggerAt, showPi),
+        pending(c, ACTION_MAIN, rec.id, SLOT_MAIN)
       )
     } catch (e: SecurityException) {
       am.setAndAllowWhileIdle(
-        AlarmManager.RTC_WAKEUP, triggerAtMillis,
-        pending(c, ACTION_MAIN, RC_MAIN)
+        AlarmManager.RTC_WAKEUP, rec.triggerAt,
+        pending(c, ACTION_MAIN, rec.id, SLOT_MAIN)
       )
     }
   }
 
-  fun cancelMain(c: Context) {
-    val am = c.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
-    am?.cancel(pending(c, ACTION_MAIN, RC_MAIN))
-    cancelBackups(c)
-    confirmAwake(c)
-    Prefs.put(c, Prefs.KEY_NEXT_ALARM, 0L)
-    Prefs.put(c, Prefs.KEY_STOPPED, true)
-    Prefs.put(c, Prefs.KEY_SESSION, "")
+  fun deleteAlarm(c: Context, id: String): Boolean {
+    val alarms = AlarmStore.all(c)
+    val rec = alarms.firstOrNull { it.id == id } ?: return false
+    cancelRecordIntents(c, rec)
+    val wasRinging = rec.state == AlarmRecord.STATE_RINGING
+    val wasGuarding = rec.state == AlarmRecord.STATE_GUARDING
+    alarms.remove(rec)
+    AlarmStore.save(c, alarms)
+    if (wasRinging) {
+      stopRingService(c)
+      fireNextQueued(c)
+    }
+    if (wasGuarding) GuardService.stop(c)
+    return true
   }
 
-  /**
-   * Backups at +5/+10/+15 minutes. Each backup that fires while not
-   * proof-stopped schedules another one +15 min out, so the chase
-   * never runs out (see AlarmReceiver).
-   */
-  fun scheduleBackups(c: Context) {
-    val now = System.currentTimeMillis()
-    scheduleBackupAt(c, now + 5 * 60_000L, RC_BACKUPS[0])
-    scheduleBackupAt(c, now + 10 * 60_000L, RC_BACKUPS[1])
-    scheduleBackupAt(c, now + 15 * 60_000L, RC_BACKUPS[2])
+  fun deleteByTime(c: Context, hour: Int, minute: Int): Int {
+    val ids = AlarmStore.all(c)
+      .filter { it.hour == hour && it.minute == minute && it.state == AlarmRecord.STATE_WAITING }
+      .map { it.id }
+    ids.forEach { deleteAlarm(c, it) }
+    return ids.size
   }
 
-  fun scheduleChaseBackup(c: Context) {
-    val now = System.currentTimeMillis()
-    val rc = 200 + ((now / 60_000L) % 50).toInt()
-    scheduleBackupAt(c, now + 15 * 60_000L, rc)
+  fun setEnabled(c: Context, id: String, enabled: Boolean): Boolean {
+    val alarms = AlarmStore.all(c)
+    val rec = alarms.firstOrNull { it.id == id } ?: return false
+    if (rec.state != AlarmRecord.STATE_WAITING) return false
+    rec.enabled = enabled
+    if (enabled && rec.triggerAt <= System.currentTimeMillis()) {
+      rec.triggerAt = RemoteClient.nextTrigger(rec.hour, rec.minute)
+    }
+    AlarmStore.save(c, alarms)
+    if (enabled) scheduleRecord(c, rec) else cancelRecordIntents(c, rec)
+    return true
   }
 
-  private fun scheduleBackupAt(c: Context, at: Long, rc: Int) {
+  fun disableByTime(c: Context, hour: Int, minute: Int): Int {
+    val ids = AlarmStore.all(c)
+      .filter { it.hour == hour && it.minute == minute && it.state == AlarmRecord.STATE_WAITING }
+      .map { it.id }
+    ids.forEach { setEnabled(c, it, false) }
+    return ids.size
+  }
+
+  private fun cancelRecordIntents(c: Context, rec: AlarmRecord) {
     val am = c.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-    try {
-      am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pending(c, ACTION_BACKUP, rc))
-    } catch (e: SecurityException) {
-      am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pending(c, ACTION_BACKUP, rc))
+    am.cancel(pending(c, ACTION_MAIN, rec.id, SLOT_MAIN))
+    for (slot in SLOT_BACKUP_BASE..SLOT_BACKUP_BASE + 2) {
+      am.cancel(pending(c, ACTION_BACKUP, rec.id, slot))
+    }
+    am.cancel(pending(c, ACTION_GUARD, rec.id, SLOT_GUARD))
+  }
+
+  fun fireAlarm(c: Context, id: String) {
+    val alarms = AlarmStore.all(c)
+    val rec = alarms.firstOrNull { it.id == id } ?: return
+    if (!rec.enabled || rec.state == AlarmRecord.STATE_DONE) return
+    val ringing = alarms.firstOrNull { it.state == AlarmRecord.STATE_RINGING }
+    when {
+      ringing != null && ringing.id != rec.id -> {
+        rec.state = AlarmRecord.STATE_QUEUED
+        AlarmStore.save(c, alarms)
+      }
+      else -> {
+        alarms.filter { it.state == AlarmRecord.STATE_GUARDING && it.id != rec.id }
+          .forEach {
+            it.state = AlarmRecord.STATE_DONE
+            it.guardWatchUntil = 0L
+            cancelRecordIntents(c, it)
+          }
+        GuardService.stop(c)
+        rec.state = AlarmRecord.STATE_RINGING
+        rec.sessionId = StopCode.newSessionId()
+        rec.ringStart = System.currentTimeMillis()
+        rec.guardWatchUntil = 0L
+        AlarmStore.save(c, alarms)
+        scheduleBackups(c, rec)
+        AlarmReceiver.startRinging(c)
+      }
     }
   }
 
-  fun cancelBackups(c: Context) {
-    val am = c.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-    for (rc in RC_BACKUPS) am.cancel(pending(c, ACTION_BACKUP, rc))
-    for (rc in 200 until 250) am.cancel(pending(c, ACTION_BACKUP, rc))
+  private fun fireNextQueued(c: Context) {
+    val next = AlarmStore.queued(c).firstOrNull() ?: return
+    fireAlarm(c, next.id)
   }
 
-  /**
-   * Snooze guard (activity-observation based): after a proof stop,
-   * watch for actual phone use during the watch window. Inactivity
-   * reaching the threshold inside the window rings again with a
-   * fresh session. See GuardService.
-   */
-  fun startGuardWatch(c: Context) {
-    if (!Prefs.guardEnabled(c)) return
+  fun scheduleBackups(c: Context, rec: AlarmRecord) {
     val now = System.currentTimeMillis()
-    Prefs.put(c, Prefs.KEY_GUARD_WATCH_UNTIL, now + Prefs.guardWindowMin(c) * 60_000L)
-    Prefs.put(c, Prefs.KEY_GUARD_LAST_ACTIVITY, now)
-    GuardService.start(c)
-    scheduleGuardBackstop(c)
+    scheduleBackupAt(c, rec.id, now + 5 * 60_000L, SLOT_BACKUP_BASE)
+    scheduleBackupAt(c, rec.id, now + 10 * 60_000L, SLOT_BACKUP_BASE + 1)
+    scheduleBackupAt(c, rec.id, now + 15 * 60_000L, SLOT_BACKUP_BASE + 2)
   }
 
-  /** Exact-alarm backstop in case GuardService is killed. */
-  fun scheduleGuardBackstop(c: Context) {
-    val watchUntil = Prefs.guardWatchUntil(c)
-    if (watchUntil == 0L) return
-    val last = Prefs.guardLastActivity(c)
-    val at = minOf(last + Prefs.guardInactivityMin(c) * 60_000L, watchUntil)
-    val am = c.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-    try {
-      am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pending(c, ACTION_GUARD, RC_GUARD))
-    } catch (e: SecurityException) {
-      am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pending(c, ACTION_GUARD, RC_GUARD))
+  fun backupFired(c: Context, id: String) {
+    val alarms = AlarmStore.all(c)
+    val rec = alarms.firstOrNull { it.id == id } ?: return
+    when (rec.state) {
+      AlarmRecord.STATE_RINGING -> {
+        rec.chaseSlot = (rec.chaseSlot + 1) % 3
+        AlarmStore.save(c, alarms)
+        scheduleBackupAt(
+          c, rec.id, System.currentTimeMillis() + 15 * 60_000L,
+          SLOT_BACKUP_BASE + rec.chaseSlot
+        )
+        AlarmReceiver.startRinging(c)
+      }
+      AlarmRecord.STATE_WAITING, AlarmRecord.STATE_QUEUED -> fireAlarm(c, id)
+      else -> Unit
     }
   }
 
-  /** Guard fired: ring again, fresh session, proof required again. */
-  fun fireGuard(c: Context) {
-    Prefs.put(c, Prefs.KEY_GUARD_WATCH_UNTIL, 0L)
-    Prefs.put(c, Prefs.KEY_SESSION, StopCode.newSessionId())
-    Prefs.put(c, Prefs.KEY_STOPPED, false)
-    Prefs.put(c, Prefs.KEY_RING_START, System.currentTimeMillis())
-    scheduleBackups(c)
-    AlarmReceiver.startRinging(c)
+  private fun scheduleBackupAt(c: Context, alarmId: String, at: Long, slot: Int) {
+    val am = c.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+    try {
+      am.setExactAndAllowWhileIdle(
+        AlarmManager.RTC_WAKEUP, at, pending(c, ACTION_BACKUP, alarmId, slot)
+      )
+    } catch (e: SecurityException) {
+      am.setAndAllowWhileIdle(
+        AlarmManager.RTC_WAKEUP, at, pending(c, ACTION_BACKUP, alarmId, slot)
+      )
+    }
   }
 
-  /** Wake-up complete / user confirmed awake: disarm the guard. */
+  fun proofStop(c: Context) {
+    val alarms = AlarmStore.all(c)
+    val rec = alarms.firstOrNull { it.state == AlarmRecord.STATE_RINGING } ?: return
+    cancelRecordIntents(c, rec)
+    rec.sessionId = ""
+    val queued = alarms.filter { it.state == AlarmRecord.STATE_QUEUED }
+      .minByOrNull { it.triggerAt }
+    if (queued != null) {
+      rec.state = AlarmRecord.STATE_DONE
+      AlarmStore.save(c, alarms)
+      stopRingService(c)
+      fireAlarm(c, queued.id)
+      return
+    }
+    if (rec.guardEnabled) {
+      val now = System.currentTimeMillis()
+      rec.state = AlarmRecord.STATE_GUARDING
+      rec.guardWatchUntil = now + rec.guardWindowMin * 60_000L
+      rec.guardLastActivity = now
+      AlarmStore.save(c, alarms)
+      stopRingService(c)
+      GuardService.start(c)
+      scheduleGuardBackstop(c, rec)
+    } else {
+      rec.state = AlarmRecord.STATE_DONE
+      AlarmStore.save(c, alarms)
+      stopRingService(c)
+    }
+  }
+
+  fun scheduleGuardBackstop(c: Context, rec: AlarmRecord) {
+    if (rec.guardWatchUntil == 0L) return
+    val at = minOf(
+      rec.guardLastActivity + rec.guardInactivityMin * 60_000L,
+      rec.guardWatchUntil
+    )
+    val am = c.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+    try {
+      am.setExactAndAllowWhileIdle(
+        AlarmManager.RTC_WAKEUP, at, pending(c, ACTION_GUARD, rec.id, SLOT_GUARD)
+      )
+    } catch (e: SecurityException) {
+      am.setAndAllowWhileIdle(
+        AlarmManager.RTC_WAKEUP, at, pending(c, ACTION_GUARD, rec.id, SLOT_GUARD)
+      )
+    }
+  }
+
+  fun guardBackstopFired(c: Context, id: String) {
+    val alarms = AlarmStore.all(c)
+    val rec = alarms.firstOrNull { it.id == id } ?: return
+    if (rec.state != AlarmRecord.STATE_GUARDING) return
+    val now = System.currentTimeMillis()
+    when {
+      now >= rec.guardWatchUntil -> confirmAwake(c)
+      now - rec.guardLastActivity >= rec.guardInactivityMin * 60_000L -> fireGuard(c, rec.id)
+      else -> scheduleGuardBackstop(c, rec)
+    }
+  }
+
+  fun fireGuard(c: Context, id: String) {
+    val alarms = AlarmStore.all(c)
+    val rec = alarms.firstOrNull { it.id == id } ?: return
+    if (rec.state != AlarmRecord.STATE_GUARDING) return
+    rec.state = AlarmRecord.STATE_WAITING
+    rec.guardWatchUntil = 0L
+    AlarmStore.save(c, alarms)
+    GuardService.stop(c)
+    fireAlarm(c, id)
+  }
+
   fun confirmAwake(c: Context) {
-    val am = c.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
-    am?.cancel(pending(c, ACTION_GUARD, RC_GUARD))
-    Prefs.put(c, Prefs.KEY_GUARD_WATCH_UNTIL, 0L)
+    val alarms = AlarmStore.all(c)
+    var changed = false
+    alarms.filter { it.state == AlarmRecord.STATE_GUARDING }.forEach {
+      it.state = AlarmRecord.STATE_DONE
+      it.guardWatchUntil = 0L
+      cancelRecordIntents(c, it)
+      changed = true
+    }
+    if (changed) AlarmStore.save(c, alarms)
     GuardService.stop(c)
   }
 
-  /** Proof stop: stop ringing, then enter the guard watch window. */
-  fun proofStop(c: Context) {
-    stopAll(c)
-    startGuardWatch(c)
+  fun stopAll(c: Context) {
+    val alarms = AlarmStore.all(c)
+    alarms.forEach {
+      when (it.state) {
+        AlarmRecord.STATE_RINGING, AlarmRecord.STATE_QUEUED -> {
+          it.state = AlarmRecord.STATE_DONE
+          it.sessionId = ""
+          cancelRecordIntents(c, it)
+        }
+      }
+    }
+    AlarmStore.save(c, alarms)
+    stopRingService(c)
   }
 
-  /** Emergency stop: clear state, cancel chase and guard, stop service. */
-  fun stopAll(c: Context) {
-    Prefs.put(c, Prefs.KEY_STOPPED, true)
-    Prefs.put(c, Prefs.KEY_SESSION, "")
-    cancelBackups(c)
+  private fun stopRingService(c: Context) {
     val svc = Intent(c, AlarmService::class.java).setAction(AlarmService.ACTION_STOP)
-    c.startService(svc)
+    runCatching { c.startService(svc) }
+  }
+
+  fun rescheduleAll(c: Context) {
+    val alarms = AlarmStore.all(c)
+    val now = System.currentTimeMillis()
+    var toFire: AlarmRecord? = null
+    for (rec in alarms.sortedBy { it.triggerAt }) {
+      when (rec.state) {
+        AlarmRecord.STATE_WAITING -> {
+          if (!rec.enabled) continue
+          if (rec.triggerAt > now) scheduleRecord(c, rec)
+          else if (toFire == null) toFire = rec
+          else rec.state = AlarmRecord.STATE_QUEUED
+        }
+        AlarmRecord.STATE_QUEUED -> if (toFire == null) toFire = rec
+        AlarmRecord.STATE_RINGING -> {
+          scheduleBackups(c, rec)
+          AlarmReceiver.startRinging(c)
+        }
+        AlarmRecord.STATE_GUARDING -> {
+          when {
+            now >= rec.guardWatchUntil &&
+              now - rec.guardLastActivity >= rec.guardInactivityMin * 60_000L -> {
+              if (toFire == null) {
+                rec.state = AlarmRecord.STATE_WAITING
+                toFire = rec
+              }
+            }
+            now >= rec.guardWatchUntil -> {
+              rec.state = AlarmRecord.STATE_DONE
+              rec.guardWatchUntil = 0L
+            }
+            else -> {
+              GuardService.start(c)
+              scheduleGuardBackstop(c, rec)
+            }
+          }
+        }
+      }
+    }
+    AlarmStore.save(c, alarms)
+    toFire?.let { fireAlarm(c, it.id) }
+  }
+
+  fun scheduleMain(c: Context, triggerAtMillis: Long) {
+    addAlarmAt(c, triggerAtMillis, "legacy")
+  }
+
+  fun cancelMain(c: Context) {
+    AlarmStore.nextWaiting(c)?.let { deleteAlarm(c, it.id) }
   }
 }

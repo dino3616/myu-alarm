@@ -1,6 +1,6 @@
 # myu-alarm（みゅアラーム）
 
-起床証明でだけ止まる、みゅ専用アラーム。Expo（開発ビルド）+ bun + Vite（vite-plus）+ Oxc 構成。デザイン設計は [docs/design.md](docs/design.md)（UX 5段階モデル＋OOUI）。主経路は「写真を送る → みゅが判定 → みゅが遠隔停止」。
+起床証明でだけ止まる、みゅ専用アラーム。Turborepoモノレポ（apps/mobile = Expo、apps/server = Cloudflare Workers、packages/shared = 共有プロトコル）。bun + Vite（vite-plus）+ Oxc 構成。経緯は [docs/adr-0001-monorepo-typescript.md](docs/adr-0001-monorepo-typescript.md)。デザイン設計は [docs/design.md](docs/design.md)（UX 5段階モデル＋OOUI）。主経路は「写真を送る → みゅが判定 → みゅが遠隔停止」。
 
 - 音量フェードイン（15秒 / 30秒 / 1分 / 5分、小さい音から最大へ）
 - イヤホン接続時はイヤホン内のみで鳴る（有線 / Bluetooth / BLE / USB ヘッドセット検出、`MediaPlayer.setPreferredDevice`）
@@ -26,10 +26,28 @@
 | パッケージマネージャ / スクリプト実行 | bun（`packageManager: bun@1.4.4`）                                                                          |
 | Webプレビュー / check / test          | Vite（vite-plus の `vp dev` / `vp check` / `vp test`、`vite` は `@voidzero-dev/vite-plus-core` にoverride） |
 | lint / format                         | Oxc（oxlint / oxfmt、`vp check` にも含まれる）                                                              |
-| 設定UI                                | React Native + TypeScript（`App.tsx`、`src/alarmSettings.ts`）                                              |
+| 設定UI                                | React Native + TypeScript（`apps/mobile/app.tsx`、`apps/mobile/src/alarm-settings.ts`）                                              |
 | アラーム本体                          | Expo Modules API のカスタムネイティブモジュール（Kotlin、`modules/myu-alarm/`）                             |
-| 権限・コンポーネント注入              | config plugin（`plugins/withMyuAlarm.js`）                                                                  |
+| 権限・コンポーネント注入              | config plugin（`apps/mobile/plugins/with-myu-alarm.ts`）                                                                  |
 | ネイティブJSバンドル                  | **Metro**（下記）                                                                                           |
+
+### Babel はなぜあるのか / Viteで置き換えられないのか
+
+BabelはMetroのトランスフォーマそのもので、babel-preset-expo（JSX/TS変換）、
+NativeWindのclassName変換、Reanimated/Workletsのワークレット変換が
+すべてBabelプラグインとして実装されている。Expoネイティブのバンドルは
+Metro固定であり、ViteはWebターゲット用なので置き換えはできない。
+逆にサーバー（Workers/ローカル）とWebプレビューはBabel不要で、
+bun/Viteでビルド・実行している。設定ファイル自体はTypeScript化済み
+（babel.config.ts / metro.config.ts / tailwind.config.ts）。
+config pluginもTS（plugins/with-myu-alarm.ts）で、Expoがrequire()で
+読むため生成物JS（plugins/dist/、gitignore）をeas-build-pre-installで作る。
+リポジトリ内に手書きのJS（.js/.mjs/.cjs）は置かない。
+
+UIはNativeWind（Tailwind CSS v3）+ shadcnの構造・作法
+（components/ui/*.tsx、lib/utils.tsのcn()、バリアントはtailwind-variantsのtv）。
+react-native-reusablesは依存の重さとバージョン固定との衝突リスクから不採用
+（ADR参照）。
 
 ### Metro と Vite の役割分担（正直な話）
 
@@ -75,7 +93,7 @@ bun run build:dev   # eas build --profile development --platform android
 1. アプリを開き、「みゅとの接続」に表示される Expo Push Token をみゅに渡す
 2. みゅ側は `push-token.txt`（gitignore済み）に保存する
 3. 鳴動中、ユーザーがベッド外写真＋セッションIDをみゅに送る
-4. みゅが合格と判定したら `python3 tools/send-stop-push.py <セッションID>` で停止pushを送る
+4. みゅが合格と判定したら `bun apps/server/tools/send-stop-push.ts <セッションID>` で停止pushを送る
 5. アプリがコードを検証して停止し、二度寝ガード監視に入る
 
 注意: Android の Expo Push 配信には FCM 資格情報の EAS 設定が必要な場合がある。届かない場合は deep link `myualarm://stop?session=...&code=...` をみゅが送り、タップで止める経路を使う。
@@ -111,31 +129,31 @@ print(code)
 ## ディレクトリ
 
 ```
-App.tsx                     設定UI（React Native + TypeScript）
-src/alarmSettings.ts        設定モデルと純粋ロジック（テスト対象）
+apps/mobile/app.tsx                     設定UI（React Native + TypeScript）
+apps/mobile/src/alarm-settings.ts        設定モデルと純粋ロジック（テスト対象）
 src/web/                    Vite Webプレビュー
 modules/myu-alarm/          Expoネイティブモジュール（Kotlin）
   android/.../jp/dino3616/myualarm/   アラーム本体（Service/Activity/Receiver/StopCode）
   android/.../expo/modules/myualarm/  Expo Modules APIブリッジ
-plugins/withMyuAlarm.js     権限・コンポーネント注入config plugin
+apps/mobile/plugins/with-myu-alarm.ts     権限・コンポーネント注入config plugin
 app.json / eas.json         Expo / EAS設定
 vite.config.ts              vite-plus（Webプレビュー・check・test）
-metro.config.js             Metro（ネイティブバンドル）
+apps/mobile/metro.config.ts             Metro（ネイティブバンドル）
 ```
 
 ## 遠隔コマンド（Firebase不要・HTTPSロングポーリング）
 
 みゅが自律してアラームをセット／停止するための経路。Expo Push / FCM は使わない。
 
-- サーバー: `server/server.mjs`（Node標準ライブラリのみ、localhost:8787）
+- サーバー: `apps/server/src/local-server.ts`（Node標準ライブラリのみ、localhost:8787）
   - `POST /sessions/:id/stop`（管理トークン）: 署名付き停止コマンド登録
   - `GET /sessions/:id/command?wait=25`（デバイストークン）: 鳴動中ロングポーリング
   - `POST /commands/set`（管理トークン）: HMAC署名付きセットコマンド登録
   - `GET /commands/set?wait=25&since=<nonce>`（デバイストークン）: 常駐ポーリング
   - ack エンドポイントあり。コマンドはHMAC署名で検証されるため、URLが漏れても
     第三者はセットも停止もできない
-- みゅ側: `tools/send-stop.py <session>` / `tools/send-set.py <hour> <minute>`（追加）/
-  `tools/send-delete.py <hour> <minute> [--disable]`（削除/無効化）
+- みゅ側: `apps/server/tools/send-stop.ts <session>` / `apps/server/tools/send-set.ts <hour> <minute>`（追加）/
+  `apps/server/tools/send-delete.ts <hour> <minute> [--disable]`（削除/無効化）
 - コマンドはサーバー側でキュー化される（単一スロットではない）。2:00と2:30を
   続けて送っても両方届き、アプリは適用後に即再ポーリングして消化する
 - アプリ側: 鳴動中は AlarmService が停止コマンドをロングポーリング。
@@ -152,14 +170,14 @@ metro.config.js             Metro（ネイティブバンドル）
 ### 公開方法と現状（2026-12-13 デプロイ済み）
 
 **公開URL: https://myu-alarm.shio3616.workers.dev**（Cloudflare Workers、
-Worker名 `myu-alarm`）。実装は `server/worker.mjs`、状態保持は Durable
+Worker名 `myu-alarm`）。実装は `apps/server/src/worker.ts`、状態保持は Durable
 Objects（単一 `Mailbox` インスタンス）。KVは結果整合性で最大60秒遅れる
 ため、鳴動中の停止コマンド配送には不向きで不採用。DOなら強整合かつ
 ロングポーリングのwaiterをコマンド到着と同時に起こせる。無料枠で十分
 （常駐・鳴動中とも25秒ロングポーリングの連続、約2.4リクエスト/分）。
 `ADMIN_TOKEN` / `DEVICE_TOKEN` は Worker secret として登録済み
-（ローカル `server/.env` と同値）。`tools/send-set.py` /
-`tools/send-stop.py` は `.env` の `PUBLIC_URL` を叩く。
+（ローカル `apps/server/.env` と同値）。`apps/server/tools/send-set.ts` /
+`apps/server/tools/send-stop.ts` は `.env` の `PUBLIC_URL` を叩く。
 注意: Cloudflareは一部のデフォルトライブラリUAを403（error 1010）で
 弾くため、ツールとアプリ双方で明示的な User-Agent を送る。
 
@@ -176,8 +194,8 @@ gitignore対象）に保存。タップすれば自律セット／遠隔停止�
   で失敗する（プロキシ認証を cloudflared が扱えず、平文応答をTLSと誤認）
 - Tailscale はクライアント専用で Funnel/Serve 不可
 
-ローカル版 `server/server.mjs`（localhost:8787）は開発・フォールバック用
-に残す。Workers版の再デプロイは `server/worker.mjs` を
+ローカル版 `apps/server/src/local-server.ts`（localhost:8787）は開発・フォールバック用
+に残す。Workers版の再デプロイは `apps/server/src/worker.ts` を
 `PUT /accounts/:id/workers/scripts/myu-alarm`（multipart、metadataに
 DOバインディング＋secret＋`new_sqlite_classes` マイグレーション）で
 アップロードする。
@@ -188,9 +206,9 @@ DOバインディング＋secret＋`new_sqlite_classes` マイグレーション
    接続設定（サーバーURL/トークン）と既存アラームは保存される
    （再接続リンクのタップは不要）。旧単一アラームは一覧に1件として移行される
 2. アプリウィンドウを閉じる（最近のアプリからスワイプで消す）
-3. みゅが `tools/send-set.py` で2分後と4分後の時刻を続けてセット
+3. みゅが `apps/server/tools/send-set.ts` で2分後と4分後の時刻を続けてセット
 4. 数秒以内に両方ともアラーム一覧に現れ、順に鳴ることを確認
    （1つ目を証明停止すると、監視中でも2つ目が時刻に鳴る）
-5. ベッド外写真を送り、みゅが `tools/send-stop.py <session>` で止める
-6. `tools/send-delete.py <hour> <minute>` で待機中アラームが消えることを確認
+5. ベッド外写真を送り、みゅが `apps/server/tools/send-stop.ts <session>` で止める
+6. `apps/server/tools/send-delete.ts <hour> <minute>` で待機中アラームが消えることを確認
 7. 再起動後も常駐通知が戻り、セット済みアラームが全て鳴ることを確認

@@ -44,3 +44,4 @@ apps/server/connect-link.txt
 connect-widget.html
 apps/server/connect-link.txt
 apps/mobile/plugins/dist/
+.turbo/

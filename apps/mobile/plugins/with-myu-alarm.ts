@@ -73,7 +73,7 @@ const withMyuAlarm: ConfigPlugin = (config) => {
     }
     // Connection settings (server URL, encrypted device token) must
     // not ride along in Android auto-backup / device transfer.
-    application.$ = application.$ ?? {};
+    application.$ = (application.$ ?? {}) as typeof application.$;
     application.$["android:allowBackup"] = "false";
 
     ensureComponent(application, "activity", "jp.dino3616.myualarm.RingActivity", {

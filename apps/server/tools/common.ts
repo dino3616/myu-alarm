@@ -51,6 +51,10 @@ export async function postAdmin(path: string, body: unknown): Promise<void> {
   const adminToken = env["ADMIN_TOKEN"];
   if (!adminToken) throw new Error("ADMIN_TOKEN is not set in apps/server/.env");
   const base = env["PUBLIC_URL"] || "http://127.0.0.1:8787";
+  // Never send the admin token over plaintext HTTP to a remote host.
+  if (!base.startsWith("https://") && !/^http:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/.test(base)) {
+    throw new Error("PUBLIC_URL must be https:// (http is only allowed for localhost)");
+  }
   const res = await fetch(`${base}${path}`, {
     method: "POST",
     headers: {

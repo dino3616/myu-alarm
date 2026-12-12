@@ -15,13 +15,16 @@
 // Run with bun: `bun run src/local-server.ts` (see start.sh).
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import {
   COMMAND_TTL_MS,
   MAX_COMMAND_QUEUE,
   MAX_LONG_POLL_SEC,
+  MAX_REQUEST_BODY_BYTES,
   SESSION_ID_PATTERN,
   STOP_CODE_PATTERN,
+  STOP_COMMAND_TTL_MS,
+  sanitizeSetCommand,
   type SetCommand,
   type StopCommand,
 } from "@myu-alarm/shared";
@@ -78,21 +81,39 @@ function persist(): void {
 
 function tokenOk(req: IncomingMessage, expected: string): boolean {
   const got = (req.headers.authorization || "").replace(/^Bearer\s+/i, "");
-  if (!got || got.length !== expected.length) return false;
-  return timingSafeEqual(Buffer.from(got), Buffer.from(expected));
+  // Hash both sides to a fixed size first: no length/content timing leak.
+  const a = createHash("sha256").update(got).digest();
+  const b = createHash("sha256").update(expected).digest();
+  return timingSafeEqual(a, b);
 }
 
 function json(res: ServerResponse, status: number, body: unknown): void {
   const data = JSON.stringify(body);
-  res.writeHead(status, { "Content-Type": "application/json" });
+  res.writeHead(status, {
+    "Content-Type": "application/json",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+  });
   res.end(data);
 }
 
-async function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+/** JSON body with a hard size cap; null when too large. */
+async function readBody(req: IncomingMessage): Promise<Record<string, unknown> | null> {
   const chunks: Buffer[] = [];
-  for await (const c of req) chunks.push(c as Buffer);
+  let total = 0;
+  for await (const c of req) {
+    total += (c as Buffer).byteLength;
+    if (total > MAX_REQUEST_BODY_BYTES) return null;
+    chunks.push(c as Buffer);
+  }
   const text = Buffer.concat(chunks).toString("utf8");
-  return text ? (JSON.parse(text) as Record<string, unknown>) : {};
+  if (!text) return {};
+  try {
+    const body: unknown = JSON.parse(text);
+    return body && typeof body === "object" ? (body as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
 }
 
 function loadQueue(): StoredSetCommand[] {
@@ -139,37 +160,51 @@ function waitFor(key: string, ms: number, req: IncomingMessage): Promise<void> {
 
 function stopCommand(sessionId: string): StoredStopCommand | undefined {
   const cmd = commands[sessionId];
-  return cmd && !Array.isArray(cmd) && "code" in cmd ? (cmd as StoredStopCommand) : undefined;
+  if (!cmd || Array.isArray(cmd) || !("code" in cmd)) return undefined;
+  const stored = cmd as StoredStopCommand;
+  if (Date.now() - (stored.createdAt || 0) >= STOP_COMMAND_TTL_MS) {
+    delete commands[sessionId];
+    persist();
+    return undefined;
+  }
+  return stored;
 }
 
 const server = createServer(async (req, res) => {
   try {
     const url = new URL(req.url || "/", "http://localhost");
-    if (url.pathname === "/healthz") return json(res, 200, { ok: true });
+    if (url.pathname === "/healthz") {
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        return json(res, 405, { error: "method not allowed" });
+      }
+      return json(res, 200, { ok: true });
+    }
 
     // Alarm commands are a QUEUE (same as worker.ts): back-to-back
     // sets must not overwrite each other before the resident poll.
     if (url.pathname === "/commands/set" && req.method === "POST") {
       if (!tokenOk(req, ADMIN_TOKEN)) return json(res, 401, { error: "unauthorized" });
       const body = await readBody(req);
-      const { hour, minute, nonce, ts, sig } = body;
-      if (!Number.isInteger(hour) || !Number.isInteger(minute) || !nonce || !ts || !sig) {
-        return json(res, 400, { error: "hour/minute/nonce/ts/sig required" });
-      }
+      if (body === null) return json(res, 413, { error: "body too large" });
+      const cmd = sanitizeSetCommand(body);
+      if (!cmd) return json(res, 400, { error: "invalid command" });
       const queue = loadQueue();
-      queue.push({ ...body, createdAt: Date.now() } as StoredSetCommand);
+      if (queue.some((queued) => queued.nonce === cmd.nonce)) {
+        return json(res, 200, { ok: true, nonce: cmd.nonce, queued: queue.length, duplicate: true });
+      }
+      queue.push({ ...cmd, createdAt: Date.now() } as StoredSetCommand);
       commands["commands"] = queue.slice(-MAX_COMMAND_QUEUE);
       persist();
       wake("set-command");
-      return json(res, 200, { ok: true, nonce, queued: commands["commands"].length });
+      return json(res, 200, { ok: true, nonce: cmd.nonce, queued: commands["commands"].length });
     }
     if (url.pathname === "/commands/set" && req.method === "GET") {
       if (!tokenOk(req, DEVICE_TOKEN)) return json(res, 401, { error: "unauthorized" });
-      const since = url.searchParams.get("since") || "";
-      const waitSec = Math.min(
-        MAX_LONG_POLL_SEC,
-        Math.max(0, Number(url.searchParams.get("wait") || 25)),
-      );
+      const since = (url.searchParams.get("since") || "").slice(0, 128);
+      const waitRaw = Number(url.searchParams.get("wait") || 25);
+      const waitSec = Number.isFinite(waitRaw)
+        ? Math.min(MAX_LONG_POLL_SEC, Math.max(0, waitRaw))
+        : 0;
       const deadline = Date.now() + waitSec * 1000;
       let cmd = nextCommand(loadQueue(), since);
       while (!cmd && Date.now() < deadline) {
@@ -177,7 +212,7 @@ const server = createServer(async (req, res) => {
         cmd = nextCommand(loadQueue(), since);
       }
       if (!cmd) {
-        res.writeHead(204);
+        res.writeHead(204, { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
         return res.end();
       }
       const { createdAt: _createdAt, ...pub } = cmd;
@@ -185,7 +220,7 @@ const server = createServer(async (req, res) => {
     }
     if (url.pathname === "/commands/set/ack" && req.method === "POST") {
       if (!tokenOk(req, DEVICE_TOKEN)) return json(res, 401, { error: "unauthorized" });
-      const body = await readBody(req).catch((): Record<string, unknown> => ({}));
+      const body = (await readBody(req).catch((): null => null)) ?? {};
       const queue = loadQueue();
       const idx = queue.findIndex((cmd) => cmd.nonce === body.nonce);
       if (idx >= 0) {
@@ -204,6 +239,7 @@ const server = createServer(async (req, res) => {
     if (action === "stop" && req.method === "POST") {
       if (!tokenOk(req, ADMIN_TOKEN)) return json(res, 401, { error: "unauthorized" });
       const body = await readBody(req);
+      if (body === null) return json(res, 413, { error: "body too large" });
       if (typeof body.code !== "string" || !STOP_CODE_PATTERN.test(body.code)) {
         return json(res, 400, { error: "code must be 6 digits" });
       }
@@ -220,17 +256,17 @@ const server = createServer(async (req, res) => {
 
     if (action === "command" && req.method === "GET") {
       if (!tokenOk(req, DEVICE_TOKEN)) return json(res, 401, { error: "unauthorized" });
-      const waitSec = Math.min(
-        MAX_LONG_POLL_SEC,
-        Math.max(0, Number(url.searchParams.get("wait") || 25)),
-      );
+      const waitRaw = Number(url.searchParams.get("wait") || 25);
+      const waitSec = Number.isFinite(waitRaw)
+        ? Math.min(MAX_LONG_POLL_SEC, Math.max(0, waitRaw))
+        : 0;
       const deadline = Date.now() + waitSec * 1000;
       while (!stopCommand(sessionId) && Date.now() < deadline) {
         await waitFor(sessionId, deadline - Date.now(), req);
       }
       const cmd = stopCommand(sessionId);
       if (!cmd) {
-        res.writeHead(204);
+        res.writeHead(204, { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
         return res.end();
       }
       const stop: StopCommand = { type: "stop", session: sessionId, code: cmd.code };
@@ -239,10 +275,9 @@ const server = createServer(async (req, res) => {
 
     if (action === "ack" && req.method === "POST") {
       if (!tokenOk(req, DEVICE_TOKEN)) return json(res, 401, { error: "unauthorized" });
-      const cmd = stopCommand(sessionId);
-      if (cmd) {
-        cmd.ackedAt = Date.now();
-        // Keep the record briefly for debugging, then it can be pruned.
+      // Delete on ack: a stop code must not stay replayable/stored.
+      if (stopCommand(sessionId)) {
+        delete commands[sessionId];
         persist();
       }
       return json(res, 200, { ok: true });
@@ -250,7 +285,7 @@ const server = createServer(async (req, res) => {
 
     return json(res, 405, { error: "method not allowed" });
   } catch (e) {
-    console.error(e);
+    console.error("unhandled error", e instanceof Error ? e.message : "unknown");
     if (!res.headersSent) json(res, 500, { error: "internal" });
   }
 });

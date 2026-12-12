@@ -7,7 +7,7 @@
 //   POST /commands/set             (admin)  register signed set command
 //   GET  /commands/set?since=...   (device) long-poll for set command
 //   POST /commands/set/ack         (device)
-//   GET  /healthz
+//   GET  /healthz                  (public)
 //
 // Why Durable Objects over KV: commands need strong consistency and
 // immediate wakeup of long-polling waiters. KV is eventually consistent
@@ -18,13 +18,17 @@
 //
 // Auth: ADMIN_TOKEN / DEVICE_TOKEN are Worker secrets. Commands
 // themselves are HMAC-signed with STOP_SECRET (verified in the app),
-// so a leaked URL alone cannot set or stop an alarm.
+// so a leaked URL alone cannot set or stop an alarm. See
+// docs/security-audit-2026-12-13.md for the threat model.
 import {
   COMMAND_TTL_MS,
   MAX_COMMAND_QUEUE,
   MAX_LONG_POLL_SEC,
+  MAX_REQUEST_BODY_BYTES,
   SESSION_ID_PATTERN,
   STOP_CODE_PATTERN,
+  STOP_COMMAND_TTL_MS,
+  sanitizeSetCommand,
   type SetCommand,
   type StopCommand,
 } from "@myu-alarm/shared";
@@ -35,11 +39,7 @@ export interface Env {
   MAILBOX: DurableObjectNamespace;
 }
 
-/**
- * A queued set command. Extra fields sent by the admin tool (e.g.
- * `type: "delete"`) are preserved verbatim and forwarded to the app,
- * so the index signature stays open.
- */
+/** A queued set command (known fields only; see sanitizeSetCommand). */
 export interface StoredSetCommand extends SetCommand {
   createdAt: number;
   [key: string]: unknown;
@@ -74,33 +74,109 @@ function nextCommand(queue: StoredSetCommand[], since: string): StoredSetCommand
   return queue[0] ?? null;
 }
 
-function tokenOk(req: Request, expected: string | undefined): boolean {
+/**
+ * Constant-time token check. Both sides are hashed to a fixed size
+ * first so neither length nor content leaks through timing
+ * (workers-best-practices: never compare secrets with ===).
+ */
+async function tokenOk(req: Request, expected: string | undefined): Promise<boolean> {
+  if (!expected) return false;
   const got = (req.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
-  if (!expected || got.length !== expected.length) return false;
+  const enc = new TextEncoder();
+  const [gotHash, expectedHash] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(got)),
+    crypto.subtle.digest("SHA-256", enc.encode(expected)),
+  ]);
+  const a = new Uint8Array(gotHash);
+  const b = new Uint8Array(expectedHash);
+  // crypto.subtle.timingSafeEqual exists on Workers but not in the
+  // bun test runtime; the XOR loop over fixed-size hashes is the
+  // same constant-time shape.
   let diff = 0;
-  for (let i = 0; i < got.length; i++) diff |= got.charCodeAt(i) ^ expected.charCodeAt(i);
+  for (let i = 0; i < a.length; i++) diff |= (a[i] ?? 0) ^ (b[i] ?? 0);
   return diff === 0;
 }
+
+const SECURITY_HEADERS = {
+  "Cache-Control": "no-store",
+  "X-Content-Type-Options": "nosniff",
+};
 
 function json(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...SECURITY_HEADERS },
   });
 }
 
-async function readJsonBody(req: Request): Promise<Record<string, unknown>> {
-  const body: unknown = await req.json().catch(() => ({}));
-  return body && typeof body === "object" ? (body as Record<string, unknown>) : {};
+function noContent(): Response {
+  return new Response(null, { status: 204, headers: SECURITY_HEADERS });
 }
+
+/**
+ * Read a JSON body with a hard size cap (commands are tiny; buffering
+ * an unbounded body can exhaust Worker memory). Returns null when the
+ * body is too large, {} when it is missing/not a JSON object.
+ */
+async function readJsonBody(req: Request): Promise<Record<string, unknown> | null> {
+  const declared = Number(req.headers.get("content-length") || 0);
+  if (declared > MAX_REQUEST_BODY_BYTES) return null;
+  if (!req.body) return {};
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_REQUEST_BODY_BYTES) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+  const buf = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    buf.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  try {
+    const body: unknown = JSON.parse(new TextDecoder().decode(buf));
+    return body && typeof body === "object" ? (body as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function parseWaitSec(url: URL): number {
+  const raw = Number(url.searchParams.get("wait") || 25);
+  if (!Number.isFinite(raw)) return 0;
+  return Math.min(MAX_LONG_POLL_SEC, Math.max(0, raw));
+}
+
+/** Long-poll waiters per key; legit clients hold at most a couple. */
+const MAX_WAITERS_PER_KEY = 16;
 
 export class Mailbox {
   private readonly waiters = new Map<string, Set<() => void>>(); // key -> resolvers
+  private mutationChain: Promise<unknown> = Promise.resolve();
 
   constructor(
     private readonly ctx: DurableObjectState,
     private readonly env: Env,
   ) {}
+
+  /**
+   * Serialize read-modify-write mutations. The DO is single-threaded
+   * but awaits interleave: two concurrent POSTs could both load the
+   * queue, append, and save, silently dropping one command.
+   */
+  private mutate<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.mutationChain.then(fn, fn);
+    this.mutationChain = run.catch(() => {});
+    return run;
+  }
 
   private wake(key: string): void {
     const set = this.waiters.get(key);
@@ -112,8 +188,10 @@ export class Mailbox {
 
   private waitFor(key: string, ms: number): Promise<void> {
     if (ms <= 0) return Promise.resolve();
+    const existing = this.waiters.get(key);
+    if (existing && existing.size >= MAX_WAITERS_PER_KEY) return Promise.resolve();
     return new Promise((resolve) => {
-      const set = this.waiters.get(key) || new Set<() => void>();
+      const set = existing || new Set<() => void>();
       this.waiters.set(key, set);
       const done = () => {
         clearTimeout(timer);
@@ -136,40 +214,45 @@ export class Mailbox {
     // ack removes everything up to that nonce.
     if (url.pathname === "/commands/set" && req.method === "POST") {
       const body = await readJsonBody(req);
-      const { hour, minute, nonce, ts, sig } = body;
-      if (!Number.isInteger(hour) || !Number.isInteger(minute) || !nonce || !ts || !sig) {
-        return json(400, { error: "hour/minute/nonce/ts/sig required" });
-      }
-      const queue = await loadQueue(store);
-      queue.push({ ...body, createdAt: Date.now() } as StoredSetCommand);
-      await saveQueue(store, queue);
-      this.wake("set-command");
-      return json(200, { ok: true, nonce, queued: queue.length });
+      if (body === null) return json(413, { error: "body too large" });
+      const cmd = sanitizeSetCommand(body);
+      if (!cmd) return json(400, { error: "invalid command" });
+      return this.mutate(async () => {
+        const queue = await loadQueue(store);
+        // Idempotent re-post of the same nonce: queueing it twice
+        // would break since/ack semantics (first match wins).
+        if (queue.some((queued) => queued.nonce === cmd.nonce)) {
+          return json(200, { ok: true, nonce: cmd.nonce, queued: queue.length, duplicate: true });
+        }
+        queue.push({ ...cmd, createdAt: Date.now() } as StoredSetCommand);
+        await saveQueue(store, queue);
+        this.wake("set-command");
+        return json(200, { ok: true, nonce: cmd.nonce, queued: queue.length });
+      });
     }
 
     if (url.pathname === "/commands/set" && req.method === "GET") {
-      const since = url.searchParams.get("since") || "";
-      const waitSec = Math.min(
-        MAX_LONG_POLL_SEC,
-        Math.max(0, Number(url.searchParams.get("wait") || 25)),
-      );
-      const deadline = Date.now() + waitSec * 1000;
+      const since = (url.searchParams.get("since") || "").slice(0, 128);
+      const deadline = Date.now() + parseWaitSec(url) * 1000;
       let cmd = nextCommand(await loadQueue(store), since);
       while (!cmd && Date.now() < deadline) {
         await this.waitFor("set-command", deadline - Date.now());
         cmd = nextCommand(await loadQueue(store), since);
       }
-      if (!cmd) return new Response(null, { status: 204 });
+      if (!cmd) return noContent();
       const { createdAt: _createdAt, ...pub } = cmd;
       return json(200, pub);
     }
 
     if (url.pathname === "/commands/set/ack" && req.method === "POST") {
       const body = await readJsonBody(req);
-      const queue = await loadQueue(store);
-      const idx = queue.findIndex((cmd) => cmd.nonce === body.nonce);
-      if (idx >= 0) await saveQueue(store, queue.slice(idx + 1));
-      return json(200, { ok: true });
+      if (body === null) return json(413, { error: "body too large" });
+      return this.mutate(async () => {
+        const queue = await loadQueue(store);
+        const idx = queue.findIndex((cmd) => cmd.nonce === body.nonce);
+        if (idx >= 0) await saveQueue(store, queue.slice(idx + 1));
+        return json(200, { ok: true });
+      });
     }
 
     const m = url.pathname.match(/^\/sessions\/([^/]+)\/(stop|command|ack)$/);
@@ -181,60 +264,137 @@ export class Mailbox {
 
     if (action === "stop" && req.method === "POST") {
       const body = await readJsonBody(req);
+      if (body === null) return json(413, { error: "body too large" });
       if (typeof body.code !== "string" || !STOP_CODE_PATTERN.test(body.code)) {
         return json(400, { error: "code must be 6 digits" });
       }
-      const stored: StoredStopCommand = {
-        code: body.code,
-        createdAt: Date.now(),
-        ackedAt: null,
-      };
-      await store.put(key, stored);
-      this.wake(key);
-      return json(200, { ok: true, session: sessionId });
+      const code = body.code;
+      return this.mutate(async () => {
+        await this.pruneSessions(store);
+        const stored: StoredStopCommand = {
+          code,
+          createdAt: Date.now(),
+          ackedAt: null,
+        };
+        await store.put(key, stored);
+        this.wake(key);
+        return json(200, { ok: true, session: sessionId });
+      });
     }
 
     if (action === "command" && req.method === "GET") {
-      const waitSec = Math.min(
-        MAX_LONG_POLL_SEC,
-        Math.max(0, Number(url.searchParams.get("wait") || 25)),
-      );
-      const deadline = Date.now() + waitSec * 1000;
-      let cmd = await store.get<StoredStopCommand>(key);
+      const deadline = Date.now() + parseWaitSec(url) * 1000;
+      let cmd = await this.freshStop(store, key);
       while (!cmd && Date.now() < deadline) {
         await this.waitFor(key, deadline - Date.now());
-        cmd = await store.get<StoredStopCommand>(key);
+        cmd = await this.freshStop(store, key);
       }
-      if (!cmd) return new Response(null, { status: 204 });
+      if (!cmd) return noContent();
       const stop: StopCommand = { type: "stop", session: sessionId, code: cmd.code };
       return json(200, stop);
     }
 
     if (action === "ack" && req.method === "POST") {
-      const cmd = await store.get<StoredStopCommand>(key);
-      if (cmd) {
-        cmd.ackedAt = Date.now();
-        await store.put(key, cmd);
-      }
-      return json(200, { ok: true });
+      // Delete on ack: a stop code must not stay replayable (or even
+      // stored) after the app has applied it.
+      return this.mutate(async () => {
+        await store.delete(key);
+        return json(200, { ok: true });
+      });
     }
 
     return json(405, { error: "method not allowed" });
+  }
+
+  /** Stop command if present and within TTL; expired ones are deleted. */
+  private async freshStop(
+    store: DurableObjectStorage,
+    key: string,
+  ): Promise<StoredStopCommand | undefined> {
+    const cmd = await store.get<StoredStopCommand>(key);
+    if (!cmd) return undefined;
+    if (Date.now() - (cmd.createdAt || 0) >= STOP_COMMAND_TTL_MS) {
+      await store.delete(key);
+      return undefined;
+    }
+    return cmd;
+  }
+
+  /** Bound session storage: drop stop records older than the TTL. */
+  private async pruneSessions(store: DurableObjectStorage): Promise<void> {
+    const sessions = await store.list<StoredStopCommand>({ prefix: "session:" });
+    const cutoff = Date.now() - STOP_COMMAND_TTL_MS;
+    for (const [key, cmd] of sessions) {
+      if ((cmd?.createdAt || 0) < cutoff) await store.delete(key);
+    }
+  }
+}
+
+/**
+ * Best-effort failed-auth throttle, per isolate. This only slows
+ * online token guessing from one IP (tokens are 192-bit, so guessing
+ * is already infeasible); it does not stop quota exhaustion by a
+ * flood, which needs a Workers rate-limiting binding / WAF rule
+ * (see the audit doc). Successful requests are never counted, so
+ * the resident long-poll is unaffected.
+ */
+const AUTH_FAILURE_LIMIT = 60;
+const AUTH_FAILURE_WINDOW_MS = 60_000;
+const authFailures = new Map<string, { count: number; resetAt: number }>();
+
+function authThrottled(req: Request): boolean {
+  const ip = req.headers.get("cf-connecting-ip") || "unknown";
+  const entry = authFailures.get(ip);
+  return !!entry && entry.resetAt > Date.now() && entry.count >= AUTH_FAILURE_LIMIT;
+}
+
+function noteAuthFailure(req: Request): void {
+  const ip = req.headers.get("cf-connecting-ip") || "unknown";
+  const now = Date.now();
+  const entry = authFailures.get(ip);
+  if (!entry || entry.resetAt <= now) {
+    if (authFailures.size > 4096) authFailures.clear();
+    authFailures.set(ip, { count: 1, resetAt: now + AUTH_FAILURE_WINDOW_MS });
+  } else {
+    entry.count++;
   }
 }
 
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
-    const url = new URL(req.url);
-    if (url.pathname === "/healthz") return json(200, { ok: true });
+    try {
+      const url = new URL(req.url);
+      if (url.pathname === "/healthz") {
+        if (req.method !== "GET" && req.method !== "HEAD") {
+          return json(405, { error: "method not allowed" });
+        }
+        return json(200, { ok: true });
+      }
 
-    const isAdminRoute =
-      (url.pathname === "/commands/set" && req.method === "POST") ||
-      /^\/sessions\/[^/]+\/stop$/.test(url.pathname);
-    const expected = isAdminRoute ? env.ADMIN_TOKEN : env.DEVICE_TOKEN;
-    if (!tokenOk(req, expected)) return json(401, { error: "unauthorized" });
+      if (authThrottled(req)) return json(429, { error: "too many requests" });
 
-    const stub = env.MAILBOX.get(env.MAILBOX.idFromName("main"));
-    return stub.fetch(req);
+      const isAdminRoute =
+        (url.pathname === "/commands/set" && req.method === "POST") ||
+        (req.method === "POST" && /^\/sessions\/[^/]+\/stop$/.test(url.pathname));
+      const expected = isAdminRoute ? env.ADMIN_TOKEN : env.DEVICE_TOKEN;
+      if (!(await tokenOk(req, expected))) {
+        noteAuthFailure(req);
+        return json(401, { error: "unauthorized" });
+      }
+
+      const stub = env.MAILBOX.get(env.MAILBOX.idFromName("main"));
+      return await stub.fetch(req);
+    } catch (error) {
+      // Generic response; details go to Workers Logs only, never to
+      // the client (and never include headers/tokens).
+      console.error(
+        JSON.stringify({
+          message: "unhandled error",
+          error: error instanceof Error ? error.message : "unknown",
+          path: new URL(req.url).pathname,
+        }),
+      );
+      return json(500, { error: "internal" });
+    }
   },
 };

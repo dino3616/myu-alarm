@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import worker, { Mailbox, type Env, type StoredStopCommand } from "./worker.ts";
+import worker, { Mailbox, type Env } from "./worker.ts";
 
 const ADMIN = "admin-token-for-test";
 const DEVICE = "device-token-for-test";
@@ -17,6 +17,15 @@ function mockStorage() {
     },
     async delete(key: string): Promise<boolean> {
       return map.delete(key);
+    },
+    async list<T>(options?: { prefix?: string }): Promise<Map<string, T>> {
+      const out = new Map<string, T>();
+      for (const [key, value] of map) {
+        if (!options?.prefix || key.startsWith(options.prefix)) {
+          out.set(key, structuredClone(value) as T);
+        }
+      }
+      return out;
     },
   };
   return { map, storage };
@@ -68,7 +77,7 @@ describe("worker", () => {
       req("/commands/set", {
         method: "POST",
         token: DEVICE,
-        body: { hour: 8, minute: 0, nonce: "n", ts: 1, sig: "s" },
+        body: { hour: 8, minute: 0, nonce: "n", ts: 1, sig: "a".repeat(64) },
       }),
       env,
     );
@@ -77,7 +86,7 @@ describe("worker", () => {
 
   test("set -> get -> ack drains the queue", async () => {
     const { env } = setup();
-    const command = { hour: 8, minute: 0, fade: 30, nonce: "nonce-1", ts: 123, sig: "sig-1" };
+    const command = { hour: 8, minute: 0, fade: 30, nonce: "nonce-1", ts: 123, sig: "a".repeat(64) };
 
     const posted = await worker.fetch(
       req("/commands/set", { method: "POST", token: ADMIN, body: command }),
@@ -134,8 +143,92 @@ describe("worker", () => {
     expect(acked.status).toBe(200);
     expect(await acked.json()).toEqual({ ok: true });
 
-    const stored = map.get(`session:${session}`) as StoredStopCommand;
-    expect(stored.code).toBe("123456");
-    expect(typeof stored.ackedAt).toBe("number");
+    // Ack deletes the record: the stop code must not stay replayable.
+    expect(map.get(`session:${session}`)).toBeUndefined();
+    const afterAck = await worker.fetch(
+      req(`/sessions/${session}/command?wait=0`, { token: DEVICE }),
+      env,
+    );
+    expect(afterAck.status).toBe(204);
+  });
+
+  test("invalid set commands are rejected, unknown fields stripped", async () => {
+    const { env } = setup();
+    const base = { hour: 8, minute: 0, nonce: "n1", ts: 123, sig: "b".repeat(64) };
+    for (const bad of [
+      { ...base, hour: 24 },
+      { ...base, minute: -1 },
+      { ...base, nonce: "has space" },
+      { ...base, ts: "123" },
+      { ...base, sig: "short" },
+      { ...base, type: "explode" },
+      { ...base, fade: 99999 },
+    ]) {
+      const res = await worker.fetch(
+        req("/commands/set", { method: "POST", token: ADMIN, body: bad }),
+        env,
+      );
+      expect(res.status).toBe(400);
+    }
+    const posted = await worker.fetch(
+      req("/commands/set", {
+        method: "POST",
+        token: ADMIN,
+        body: { ...base, evil: "x".repeat(1000) },
+      }),
+      env,
+    );
+    expect(posted.status).toBe(200);
+    const got = await worker.fetch(req("/commands/set?wait=0", { token: DEVICE }), env);
+    expect(await got.json()).toEqual(base);
+  });
+
+  test("duplicate nonce is idempotent, concurrent posts both queue", async () => {
+    const { env } = setup();
+    const mk = (nonce: string) => ({
+      hour: 8,
+      minute: 0,
+      nonce,
+      ts: 123,
+      sig: "c".repeat(64),
+    });
+    const [a, b] = await Promise.all([
+      worker.fetch(req("/commands/set", { method: "POST", token: ADMIN, body: mk("cc-1") }), env),
+      worker.fetch(req("/commands/set", { method: "POST", token: ADMIN, body: mk("cc-2") }), env),
+    ]);
+    expect(a.status).toBe(200);
+    expect(b.status).toBe(200);
+    const dup = await worker.fetch(
+      req("/commands/set", { method: "POST", token: ADMIN, body: mk("cc-1") }),
+      env,
+    );
+    expect(await dup.json()).toEqual({ ok: true, nonce: "cc-1", queued: 2, duplicate: true });
+  });
+
+  test("oversized body gets 413 and responses are no-store", async () => {
+    const { env } = setup();
+    const res = await worker.fetch(
+      req("/commands/set", {
+        method: "POST",
+        token: ADMIN,
+        body: { hour: 8, minute: 0, nonce: "big", ts: 1, sig: "d".repeat(64), pad: "x".repeat(20000) },
+      }),
+      env,
+    );
+    expect(res.status).toBe(413);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+  });
+
+  test("expired stop command is dropped", async () => {
+    const { map, env } = setup();
+    map.set("session:ABC234", {
+      code: "123456",
+      createdAt: Date.now() - 25 * 3600 * 1000,
+      ackedAt: null,
+    });
+    const res = await worker.fetch(req("/sessions/ABC234/command?wait=0", { token: DEVICE }), env);
+    expect(res.status).toBe(204);
+    expect(map.get("session:ABC234")).toBeUndefined();
   });
 });

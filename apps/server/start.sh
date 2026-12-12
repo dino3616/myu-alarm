@@ -39,7 +39,8 @@ if [ -n "${CLOUDFLARE_TUNNEL_TOKEN:-}" ]; then
   if [ -f tunnel.pid ] && kill -0 "$(cat tunnel.pid)" 2>/dev/null; then
     echo "cloudflared already running"
   else
-    nohup "$HOME/workspace/bin/cloudflared" tunnel run --token "$CLOUDFLARE_TUNNEL_TOKEN" \
+    # Token via env, not argv (argv is visible in `ps` to other users).
+    TUNNEL_TOKEN="$CLOUDFLARE_TUNNEL_TOKEN" nohup "$HOME/workspace/bin/cloudflared" tunnel run \
       >>tunnel.log 2>&1 &
     echo $! > tunnel.pid
     echo "cloudflared started; public URL: ${PUBLIC_URL:-<set PUBLIC_URL in .env>}"

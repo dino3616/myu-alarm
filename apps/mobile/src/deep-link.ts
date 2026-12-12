@@ -5,8 +5,11 @@ export interface RemoteSetCommand {
   hour: number;
   minute: number;
   patch: Partial<AlarmSettings>;
-  serverUrl?: string;
-  deviceToken?: string;
+}
+
+export interface ConnectCommand {
+  serverUrl: string;
+  deviceToken: string;
 }
 
 /**
@@ -54,12 +57,33 @@ export function parseRemoteSet(url: string): RemoteSetCommand | null {
   }
   const confirm = intParam(q, "confirm", 0, 1);
   if (confirm !== null) patch.guardConfirmMode = confirm as 0 | 1;
-  const server = q.get("server");
-  const token = q.get("token");
-  const cmd: RemoteSetCommand = { hour, minute, patch };
-  if (server && /^https:\/\//.test(server)) cmd.serverUrl = server;
-  if (token && /^[A-Za-z0-9_-]{8,128}$/.test(token)) cmd.deviceToken = token;
-  return cmd;
+  // Connection parameters are NOT accepted here: a set link must
+  // never be able to rewrite where the app polls (that would cut
+  // みゅ off). Connection changes go through myualarm://connect,
+  // which the app confirms with the user when already configured.
+  return { hour, minute, patch };
+}
+
+/**
+ * Parse a connection link: myualarm://connect?server=https://...&token=...
+ * First connection applies immediately; rewriting an existing
+ * connection requires in-app confirmation (see app.tsx).
+ */
+export function parseConnect(url: string): ConnectCommand | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "myualarm:") return null;
+  const action = parsed.hostname || parsed.pathname.replace(/^\//, "");
+  if (action !== "connect") return null;
+  const server = parsed.searchParams.get("server") ?? "";
+  const token = parsed.searchParams.get("token") ?? "";
+  if (!/^https:\/\/[^\s]+$/.test(server)) return null;
+  if (!/^[A-Za-z0-9_-]{8,128}$/.test(token)) return null;
+  return { serverUrl: server, deviceToken: token };
 }
 
 function intParam(q: URLSearchParams, name: string, min: number, max: number): number | null {
@@ -72,13 +96,17 @@ function intParam(q: URLSearchParams, name: string, min: number, max: number): n
 
 export interface RemoteStopCommand {
   session: string;
-  code: string;
+  nonce: string;
+  ts: number;
+  sig: string;
 }
 
 /**
- * Parse a remote-stop deep link: myualarm://stop?session=K7QX2M&code=123456
- * The code is the HMAC stop code for that session; the app verifies it
- * locally, so only someone who knows the secret (みゅ) can stop the alarm.
+ * Parse a remote-stop deep link:
+ *   myualarm://stop?session=K7QX2M&nonce=...&ts=...&sig=...
+ * The signature is ECDSA over `stop:<session>:<nonce>:<ts>`, verified
+ * natively against the embedded public key. Only みゅ (private-key
+ * holder) can produce it. There is no manual stop code anymore.
  */
 export function parseRemoteStop(url: string): RemoteStopCommand | null {
   let parsed: URL;
@@ -91,8 +119,12 @@ export function parseRemoteStop(url: string): RemoteStopCommand | null {
   const action = parsed.hostname || parsed.pathname.replace(/^\//, "");
   if (action !== "stop") return null;
   const session = parsed.searchParams.get("session") ?? "";
-  const code = parsed.searchParams.get("code") ?? "";
-  if (!/^[A-Za-z0-9]{4,16}$/.test(session)) return null;
-  if (!/^\d{6}$/.test(code)) return null;
-  return { session, code };
+  const nonce = parsed.searchParams.get("nonce") ?? "";
+  const tsRaw = parsed.searchParams.get("ts") ?? "";
+  const sig = parsed.searchParams.get("sig") ?? "";
+  if (!/^[A-Z2-9]{6}$/.test(session)) return null;
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(nonce)) return null;
+  if (!/^\d+$/.test(tsRaw)) return null;
+  if (!/^[A-Za-z0-9_-]{80,120}$/.test(sig)) return null;
+  return { session, nonce, ts: Number(tsRaw), sig };
 }

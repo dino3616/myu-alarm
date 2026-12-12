@@ -48,7 +48,8 @@ export interface PermissionState {
 
 export interface RemoteConfig {
   serverUrl: string;
-  deviceToken: string;
+  /** The token itself never crosses into JS (Keystore-encrypted natively). */
+  hasDeviceToken: boolean;
   residentEnabled: boolean;
   lastPollAtMillis: number;
   lastPollStatus: string;
@@ -66,10 +67,10 @@ interface MyuAlarmNativeModule {
   scheduleAlarm(triggerAtMillis: number): void;
   scheduleTest(): void;
   cancelAlarm(): void;
-  verifyAndStop(code: string): boolean;
+  verifySignedStop(session: string, nonce: string, ts: number, sig: string): boolean;
   confirmAwake(): void;
   getRemoteConfig(): RemoteConfig;
-  setRemoteConfig(cfg: Partial<RemoteConfig>): void;
+  setRemoteConfig(cfg: Partial<RemoteConfig> & { deviceToken?: string }): void;
   startResident(): void;
   emergencyStop(): void;
   openNotificationSettings(): void;
@@ -83,7 +84,7 @@ let nativeModule: MyuAlarmNativeModule | null = null;
 try {
   nativeModule = requireNativeModule<MyuAlarmNativeModule>("MyuAlarm");
 } catch {
-  // Web preview / Expo Go: the native alarm core is unavailable.
+  // Expo Go: the native alarm core is unavailable.
   // The settings UI still renders; alarm actions become no-ops.
   nativeModule = null;
 }

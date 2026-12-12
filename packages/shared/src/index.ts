@@ -1,11 +1,19 @@
 /**
  * Shared remote-command protocol between the mobile app and the server.
- * Wire format must stay compatible with deployed clients/servers:
- * changing these shapes breaks already-installed apps.
+ *
+ * Protocol v2 (2026-12-13, breaking): commands are signed with ECDSA
+ * P-256. The private key lives only on みゅ's machine
+ * (apps/server/.signing-key.pem); the app embeds only the public key
+ * below, so extracting the APK yields nothing that can sign. The old
+ * HMAC STOP_SECRET was embedded in the APK (BuildConfig) and is gone.
+ * See docs/adr-0002-command-signing.md.
  */
 
+/** ECDSA P-256 public key, SPKI DER base64. Public: safe to commit. */
+export const COMMAND_PUBLIC_KEY_SPKI_BASE64 =
+  "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEBKXAsp5emj4uz2ZB+0LUu456dCtWxOG2ckyApOiHT8q+ta6JCXTpsaPWKnP7TBXUDM/YJAPBhIcnbvnbcfGVqQ==";
+
 export const SESSION_ID_PATTERN = /^[A-Z2-9]{6}$/;
-export const STOP_CODE_PATTERN = /^\d{6}$/;
 /** Commands older than this are dropped (matches app-side freshness check). */
 export const COMMAND_TTL_MS = 10 * 60 * 1000;
 export const MAX_COMMAND_QUEUE = 50;
@@ -15,8 +23,36 @@ export const MAX_REQUEST_BODY_BYTES = 16 * 1024;
 /** Stop codes are single-session and short-lived; drop them after a day. */
 export const STOP_COMMAND_TTL_MS = 24 * 3600 * 1000;
 export const NONCE_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
-/** HMAC-SHA256 hex, exactly as the admin tools produce it. */
-export const SIG_PATTERN = /^[0-9a-f]{64}$/;
+/** ECDSA P-256 signature (DER), base64url. ~70-72 bytes -> 94-96 chars. */
+export const SIG_PATTERN = /^[A-Za-z0-9_-]{80,120}$/;
+
+/** Canonical payloads that get signed. App and tools must agree byte-for-byte. */
+export function setPayload(cmd: {
+  hour: number;
+  minute: number;
+  fade: number;
+  guard: number;
+  window: number;
+  inactive: number;
+  nonce: string;
+  ts: number;
+}): string {
+  return `set:${cmd.hour}:${cmd.minute}:${cmd.fade}:${cmd.guard}:${cmd.window}:${cmd.inactive}:${cmd.nonce}:${cmd.ts}`;
+}
+
+export function deletePayload(cmd: {
+  type: "delete" | "disable";
+  hour: number;
+  minute: number;
+  nonce: string;
+  ts: number;
+}): string {
+  return `${cmd.type}:${cmd.hour}:${cmd.minute}:${cmd.nonce}:${cmd.ts}`;
+}
+
+export function stopPayload(cmd: { session: string; nonce: string; ts: number }): string {
+  return `stop:${cmd.session}:${cmd.nonce}:${cmd.ts}`;
+}
 
 /** Signed set-alarm command (signature verified in the app). */
 export interface SetCommand {
@@ -40,7 +76,20 @@ export interface SetCommand {
 export interface StopCommand {
   type: "stop";
   session: string;
-  code: string;
+  nonce: string;
+  ts: number;
+  sig: string;
+}
+
+/** Validate a stop-command body; returns known fields only, or null. */
+export function sanitizeStopCommand(
+  body: Record<string, unknown>,
+): { nonce: string; ts: number; sig: string } | null {
+  const { nonce, ts, sig } = body;
+  if (typeof nonce !== "string" || !NONCE_PATTERN.test(nonce)) return null;
+  if (!Number.isInteger(ts) || (ts as number) <= 0) return null;
+  if (typeof sig !== "string" || !SIG_PATTERN.test(sig)) return null;
+  return { nonce, ts: ts as number, sig };
 }
 
 /** Optional integer fields of a set command and their valid ranges. */

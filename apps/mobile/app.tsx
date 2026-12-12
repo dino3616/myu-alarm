@@ -1,4 +1,3 @@
-import * as Notifications from "expo-notifications";
 import { useCallback, useEffect, useState } from "react";
 import { Alert, Linking, ScrollView, Switch, Text, TextInput, View } from "react-native";
 
@@ -20,20 +19,9 @@ import {
 } from "./src/alarm-settings";
 import type { AlarmSettings, VibPattern } from "./src/alarm-settings";
 import { ALARM_STATE_LABELS, alarmTimeLabel, sortAlarms } from "./src/alarms";
-import { parseRemoteSet, parseRemoteStop } from "./src/deep-link";
+import { parseConnect, parseRemoteSet, parseRemoteStop } from "./src/deep-link";
 
 const PATTERN_LABELS = ["一定", "短いパルス", "強弱の波"] as const;
-
-// Remote stop arrives as a push whose data carries the HMAC stop code.
-// The app verifies locally; only みゅ (secret holder) can issue it.
-Notifications.setNotificationHandler({
-  handleNotification: async () => ({
-    shouldShowBanner: true,
-    shouldShowList: true,
-    shouldPlaySound: false,
-    shouldSetBadge: false,
-  }),
-});
 
 type Phase = "ringing" | "guarding" | "waiting" | "idle";
 
@@ -63,21 +51,20 @@ export default function App() {
   );
   const [hour, setHour] = useState("7");
   const [minute, setMinute] = useState("30");
-  const [stopCode, setStopCode] = useState("");
   const [now, setNow] = useState(() => Date.now());
   const [remote, setRemote] = useState(() =>
     MyuAlarm
       ? MyuAlarm.getRemoteConfig()
       : {
           serverUrl: "",
-          deviceToken: "",
+          hasDeviceToken: false,
           residentEnabled: true,
           lastPollAtMillis: 0,
           lastPollStatus: "",
         },
   );
   const [serverUrlInput, setServerUrlInput] = useState(remote.serverUrl);
-  const [deviceTokenInput, setDeviceTokenInput] = useState(remote.deviceToken);
+  const [deviceTokenInput, setDeviceTokenInput] = useState("");
 
   const refresh = useCallback(() => {
     if (!MyuAlarm) return;
@@ -101,11 +88,9 @@ export default function App() {
   }, []);
 
   const tryRemoteStop = useCallback(
-    (session: string, code: string) => {
+    (stop: { session: string; nonce: string; ts: number; sig: string }) => {
       if (!MyuAlarm) return;
-      const current = MyuAlarm.getState();
-      if (current.sessionId && current.sessionId !== session) return;
-      if (MyuAlarm.verifyAndStop(code)) {
+      if (MyuAlarm.verifySignedStop(stop.session, stop.nonce, stop.ts, stop.sig)) {
         refresh();
         Alert.alert("みゅが止めた", "起床証明合格。おはよう。");
       }
@@ -113,72 +98,88 @@ export default function App() {
     [refresh],
   );
 
-  // Resident polling (みゅが自律セット) + optional push stop listener.
-  // Main remote path is HTTPS long-polling in native code; push is a
-  // future option and its token is no longer fetched/displayed.
+  // Resident polling (みゅが自律セット/遠隔停止、HTTPSロングポーリング)。
   useEffect(() => {
     MyuAlarm?.startResident();
-    const onData = (data: Record<string, unknown> | undefined) => {
-      if (
-        data?.type === "stop" &&
-        typeof data.session === "string" &&
-        typeof data.code === "string"
-      ) {
-        tryRemoteStop(data.session, data.code);
-      }
-    };
-    const received = Notifications.addNotificationReceivedListener((n) =>
-      onData(n.request.content.data as Record<string, unknown>),
-    );
-    const responded = Notifications.addNotificationResponseReceivedListener((r) =>
-      onData(r.notification.request.content.data as Record<string, unknown>),
-    );
-    return () => {
-      received.remove();
-      responded.remove();
-    };
-  }, [tryRemoteStop]);
+  }, []);
 
-  // Deep links: myualarm://set?... (遠隔セット) / myualarm://stop?... (遠隔停止)
+  // Deep links (all unauthenticated by nature, so each is gated):
+  //   myualarm://connect?server&token  初回は即適用、書き換えは確認必須
+  //   myualarm://set?hour&minute...    確認ダイアログで承認したときだけ追加
+  //   myualarm://stop?session&nonce&ts&sig  ECDSA署名検証（みゅだけが作れる）
   useEffect(() => {
     const handle = (url: string | null) => {
       if (!url || !MyuAlarm) return;
       const stop = parseRemoteStop(url);
       if (stop) {
-        tryRemoteStop(stop.session, stop.code);
+        tryRemoteStop(stop);
+        return;
+      }
+      const connect = parseConnect(url);
+      if (connect) {
+        const native = MyuAlarm;
+        const current = native.getRemoteConfig();
+        const apply = () => {
+          native.setRemoteConfig({
+            serverUrl: connect.serverUrl,
+            deviceToken: connect.deviceToken,
+          });
+          setRemote(native.getRemoteConfig());
+          setServerUrlInput(connect.serverUrl);
+          native.startResident();
+          Alert.alert("接続した", `接続先: ${connect.serverUrl}`);
+        };
+        if (!current.serverUrl && !current.hasDeviceToken) {
+          apply();
+        } else if (current.serverUrl === connect.serverUrl) {
+          apply();
+        } else {
+          Alert.alert(
+            "接続先を変更する？",
+            `現在の接続先 ${current.serverUrl} を ${connect.serverUrl} に書き換える。心当たりがなければキャンセルして。`,
+            [
+              { text: "キャンセル", style: "cancel" },
+              { text: "変更する", style: "destructive", onPress: apply },
+            ],
+          );
+        }
         return;
       }
       const cmd = parseRemoteSet(url);
       if (!cmd) return;
-      if (cmd.serverUrl || cmd.deviceToken) {
-        MyuAlarm.setRemoteConfig({
-          serverUrl: cmd.serverUrl ?? MyuAlarm.getRemoteConfig().serverUrl,
-          deviceToken: cmd.deviceToken ?? MyuAlarm.getRemoteConfig().deviceToken,
-        });
-        setRemote(MyuAlarm.getRemoteConfig());
-        setServerUrlInput(MyuAlarm.getRemoteConfig().serverUrl);
-        setDeviceTokenInput(MyuAlarm.getRemoteConfig().deviceToken);
-        MyuAlarm.startResident();
-      }
-      setHour(String(cmd.hour));
-      setMinute(String(cmd.minute).padStart(2, "0"));
-      // fade/guard in the link apply to THIS alarm only; vibe/earphone
-      // remain global settings. Adding never overwrites other alarms.
-      const merged = clampSettings({ ...clampSettings(MyuAlarm.getSettings()), ...cmd.patch });
-      MyuAlarm.setSettings(merged);
-      setSettings(merged);
-      MyuAlarm.addAlarm({
-        hour: cmd.hour,
-        minute: cmd.minute,
-        fadeSec: merged.fadeSec,
-        guardEnabled: merged.guardEnabled,
-        guardWindowMin: merged.guardWindowMin,
-        guardInactivityMin: merged.guardInactivityMin,
-        source: "deep-link",
-      });
-      const at = nextTriggerMillis(cmd.hour, cmd.minute);
-      refresh();
-      Alert.alert("アラームを追加", `${formatDateTime(at)} に追加した（既存はそのまま）`);
+      const time = `${cmd.hour}:${String(cmd.minute).padStart(2, "0")}`;
+      Alert.alert("アラームを追加する？", `リンクから ${time} のアラーム追加が要求された。`, [
+        { text: "キャンセル", style: "cancel" },
+        {
+          text: "追加する",
+          onPress: () => {
+            const native = MyuAlarm;
+            if (!native) return;
+            setHour(String(cmd.hour));
+            setMinute(String(cmd.minute).padStart(2, "0"));
+            const merged = clampSettings({
+              ...clampSettings(native.getSettings()),
+              ...cmd.patch,
+            });
+            native.setSettings(merged);
+            setSettings(merged);
+            native.addAlarm({
+              hour: cmd.hour,
+              minute: cmd.minute,
+              fadeSec: merged.fadeSec,
+              guardEnabled: merged.guardEnabled,
+              guardWindowMin: merged.guardWindowMin,
+              guardInactivityMin: merged.guardInactivityMin,
+              source: "deep-link",
+            });
+            refresh();
+            Alert.alert(
+              "アラームを追加",
+              `${formatDateTime(nextTriggerMillis(cmd.hour, cmd.minute))} に追加した（既存はそのまま）`,
+            );
+          },
+        },
+      ]);
     };
     Linking.getInitialURL()
       .then(handle)
@@ -200,7 +201,7 @@ export default function App() {
     if (isNativeAvailable) return true;
     Alert.alert(
       "ネイティブモジュールがありません",
-      "アラーム本体は開発ビルド（expo run:android / EAS development build）でのみ動きます。Expo GoやWebプレビューでは設定画面だけ表示されます。",
+      "アラーム本体は開発ビルド（expo run:android / EAS development build）でのみ動きます。Expo Goでは設定画面だけ表示されます。",
     );
     return false;
   }, []);
@@ -238,8 +239,7 @@ export default function App() {
       <Note>ベッドから抜け出した写真をみゅに送ると、みゅが遠隔で止める。</Note>
       {!isNativeAvailable ? (
         <Text className="mb-3 text-[13px] text-myu">
-          ネイティブモジュール未接続（Web / Expo Go
-          プレビュー）。アラームは開発ビルドでのみ鳴ります。
+          ネイティブモジュール未接続（Expo Go）。アラームは開発ビルドでのみ鳴ります。
         </Text>
       ) : null}
 
@@ -254,29 +254,7 @@ export default function App() {
             <Text className="my-1 text-[44px] font-bold tracking-[4px] text-myu">
               {state.sessionId}
             </Text>
-            <Note>合格したらみゅが遠隔で止める。届かないときだけ下で手入力。</Note>
-            <TextInput
-              className="mt-2 rounded-xl bg-raised py-3 text-center text-2xl tracking-[6px] text-white"
-              keyboardType="number-pad"
-              maxLength={6}
-              placeholder="停止コード（6桁）"
-              placeholderTextColor="#777777"
-              value={stopCode}
-              onChangeText={setStopCode}
-            />
-            <Button
-              label="コードで停止"
-              onPress={() => {
-                if (!requireNative() || !MyuAlarm) return;
-                if (MyuAlarm.verifyAndStop(stopCode.trim())) {
-                  setStopCode("");
-                  refresh();
-                  Alert.alert("止まった", "起床証明合格。おはよう。");
-                } else {
-                  Alert.alert("コードが違う", "鳴り続けるよ。写真とセッションIDをみゅに送って。");
-                }
-              }}
-            />
+            <Note>合格したらみゅが署名付きコマンドで遠隔停止する。手入力コードは無い。</Note>
           </>
         ) : null}
         {phase === "guarding" && state ? (
@@ -321,9 +299,7 @@ export default function App() {
       {sortAlarms(alarms).map((a) => (
         <Card key={a.id}>
           <View className="flex-row items-center justify-between">
-            <Text
-              className={`text-[36px] font-bold ${a.enabled ? "text-white" : "text-faint"}`}
-            >
+            <Text className={`text-[36px] font-bold ${a.enabled ? "text-white" : "text-faint"}`}>
               {alarmTimeLabel(a)}
             </Text>
             {a.state === "waiting" ? (
@@ -511,7 +487,11 @@ export default function App() {
         className="mt-2 rounded-xl bg-raised p-3 text-[13px] text-white"
         autoCapitalize="none"
         autoCorrect={false}
-        placeholder="デバイストークン"
+        placeholder={
+          remote.hasDeviceToken
+            ? "デバイストークン（保存済み・変更時のみ入力）"
+            : "デバイストークン"
+        }
         placeholderTextColor="#777777"
         value={deviceTokenInput}
         onChangeText={setDeviceTokenInput}
@@ -522,8 +502,9 @@ export default function App() {
         onPress={() => {
           MyuAlarm?.setRemoteConfig({
             serverUrl: serverUrlInput.trim(),
-            deviceToken: deviceTokenInput.trim(),
+            ...(deviceTokenInput.trim() ? { deviceToken: deviceTokenInput.trim() } : {}),
           });
+          setDeviceTokenInput("");
           MyuAlarm?.startResident();
           if (MyuAlarm) setRemote(MyuAlarm.getRemoteConfig());
           Alert.alert("保存した", "ポーリングを開始するよ。");

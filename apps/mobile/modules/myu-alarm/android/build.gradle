@@ -7,12 +7,8 @@ plugins {
 group = 'jp.dino3616.myualarm'
 version = '0.2.0'
 
-// Stop-code secret is injected at build time only.
-// Local:  MYU_ALARM_STOP_SECRET=$(cat STOP_SECRET.txt) bun run android
-// EAS:    eas secret:create --name MYU_ALARM_STOP_SECRET --value <secret>
-// Never commit the secret. An empty secret makes every code verification fail,
-// which fails safe (the alarm keeps ringing) rather than open.
-def stopSecret = (System.getenv('MYU_ALARM_STOP_SECRET') ?: '').replace('"', '')
+// No secret is embedded in the APK: commands are ECDSA-signed and
+// the app embeds only the public key (CommandAuth.kt).
 
 android {
   // Must differ from the app package (jp.dino3616.myualarm), otherwise the
@@ -22,10 +18,6 @@ android {
     minSdkVersion 26
     versionCode 1
     versionName '0.2.0'
-    buildConfigField 'String', 'STOP_SECRET', "\"${stopSecret}\""
-  }
-  buildFeatures {
-    buildConfig true
   }
   compileOptions {
     sourceCompatibility JavaVersion.VERSION_17

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { parseRemoteSet, parseRemoteStop } from "./deep-link";
+import { parseConnect, parseRemoteSet, parseRemoteStop } from "./deep-link";
 
 describe("parseRemoteSet", () => {
   it("parses hour/minute and setting patches", () => {
@@ -35,17 +35,40 @@ describe("parseRemoteSet", () => {
 });
 
 describe("parseRemoteStop", () => {
-  it("parses session and code", () => {
-    expect(parseRemoteStop("myualarm://stop?session=K7QX2M&code=123456")).toEqual({
+  const sig = "a".repeat(96);
+  it("parses a signed stop link", () => {
+    expect(parseRemoteStop(`myualarm://stop?session=K7QX2M&nonce=n1&ts=123&sig=${sig}`)).toEqual({
       session: "K7QX2M",
-      code: "123456",
+      nonce: "n1",
+      ts: 123,
+      sig,
     });
   });
 
-  it("rejects malformed stop links", () => {
-    expect(parseRemoteStop("myualarm://stop?session=K7QX2M")).toBeNull();
-    expect(parseRemoteStop("myualarm://stop?code=123456")).toBeNull();
-    expect(parseRemoteStop("myualarm://stop?session=K7QX2M&code=12345")).toBeNull();
-    expect(parseRemoteStop("https://stop?session=K7QX2M&code=123456")).toBeNull();
+  it("rejects malformed stop links (incl. the old 6-digit code)", () => {
+    expect(parseRemoteStop("myualarm://stop?session=K7QX2M&code=123456")).toBeNull();
+    expect(parseRemoteStop(`myualarm://stop?session=K7QX2M&nonce=n1&ts=123`)).toBeNull();
+    expect(parseRemoteStop(`myualarm://stop?session=K7QX2M&nonce=n1&ts=abc&sig=${sig}`)).toBeNull();
+    expect(parseRemoteStop(`https://stop?session=K7QX2M&nonce=n1&ts=123&sig=${sig}`)).toBeNull();
+  });
+});
+
+describe("parseConnect", () => {
+  it("parses server and token", () => {
+    expect(
+      parseConnect("myualarm://connect?server=https://example.workers.dev&token=abc12345"),
+    ).toEqual({ serverUrl: "https://example.workers.dev", deviceToken: "abc12345" });
+  });
+
+  it("rejects http servers and short tokens", () => {
+    expect(parseConnect("myualarm://connect?server=http://example.com&token=abc12345")).toBeNull();
+    expect(parseConnect("myualarm://connect?server=https://example.com&token=short")).toBeNull();
+  });
+
+  it("set links cannot carry connection parameters", () => {
+    const cmd = parseRemoteSet(
+      "myualarm://set?hour=8&minute=0&server=https://evil.example&token=abc12345",
+    );
+    expect(cmd).toEqual({ hour: 8, minute: 0, patch: {} });
   });
 });

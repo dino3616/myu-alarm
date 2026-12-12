@@ -11,3 +11,6 @@ public-url.txt
 
 # Build output
 dist/
+
+# Command-signing private key — never commit
+.signing-key.pem

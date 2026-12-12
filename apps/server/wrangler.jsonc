@@ -1,0 +1,22 @@
+{
+  // Reproducible deploy config (secrets are NOT here: ADMIN_TOKEN /
+  // DEVICE_TOKEN are Worker secrets, set via dashboard/API).
+  "name": "myu-alarm",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-12-13",
+  "observability": { "enabled": true },
+  "durable_objects": {
+    "bindings": [{ "name": "MAILBOX", "class_name": "Mailbox" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Mailbox"] }],
+  "ratelimits": [
+    {
+      "name": "RATE_LIMITER",
+      // Account-unique integer id for this rate-limit namespace.
+      "namespace_id": "3616001",
+      // Legit traffic is ~2.4 req/min; 120/min per IP per location is
+      // generous headroom and still caps quota-burning floods.
+      "simple": { "limit": 120, "period": 60 }
+    }
+  ]
+}

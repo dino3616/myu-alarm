@@ -71,6 +71,10 @@ const withMyuAlarm: ConfigPlugin = (config) => {
     if (!application) {
       throw new Error("withMyuAlarm: no <application> in AndroidManifest");
     }
+    // Connection settings (server URL, encrypted device token) must
+    // not ride along in Android auto-backup / device transfer.
+    application.$ = application.$ ?? {};
+    application.$["android:allowBackup"] = "false";
 
     ensureComponent(application, "activity", "jp.dino3616.myualarm.RingActivity", {
       "android:exported": "false",
@@ -103,7 +107,9 @@ const withMyuAlarm: ConfigPlugin = (config) => {
     };
     application.service = application.service ?? [];
     if (
-      !application.service.some((c: XmlNode) => c.$?.["android:name"] === guardService.$["android:name"])
+      !application.service.some(
+        (c: XmlNode) => c.$?.["android:name"] === guardService.$["android:name"],
+      )
     ) {
       application.service.push(guardService);
     }
@@ -126,7 +132,9 @@ const withMyuAlarm: ConfigPlugin = (config) => {
       ],
     };
     if (
-      !application.service.some((c: XmlNode) => c.$?.["android:name"] === residentService.$["android:name"])
+      !application.service.some(
+        (c: XmlNode) => c.$?.["android:name"] === residentService.$["android:name"],
+      )
     ) {
       application.service.push(residentService);
     }

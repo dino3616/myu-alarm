@@ -56,39 +56,13 @@ class RingActivity : Activity() {
     elapsedView = text("", 16, Color.LTGRAY)
     root.addView(elapsedView)
     root.addView(
-      text("自撮りと下のセッションIDをみゅに送って。\n合格したら停止コードが返ってくる。", 16, Color.LTGRAY)
+      text("ベッドから出た写真と下のセッションIDをみゅに送って。\n合格したらみゅが遠隔で止める。", 16, Color.LTGRAY)
     )
     sessionView = text(AlarmStore.ringing(this)?.sessionId ?: "", 56, Color.rgb(255, 209, 102)).apply {
       setPadding(0, 48, 0, 8)
     }
     root.addView(sessionView)
 
-    val codeInput = EditText(this).apply {
-      hint = "停止コード（6桁）"
-      textSize = 28f
-      setTextColor(Color.WHITE)
-      setHintTextColor(Color.GRAY)
-      gravity = Gravity.CENTER
-      inputType = InputType.TYPE_CLASS_NUMBER
-    }
-    root.addView(codeInput)
-
-    val stop = Button(this).apply {
-      text = "停止コードで止める"
-      textSize = 20f
-      setOnClickListener {
-        val input = codeInput.text.toString()
-        if (StopCode.verify(AlarmStore.ringing(this@RingActivity)?.sessionId, input)) {
-          AlarmScheduler.proofStop(this@RingActivity)
-          Toast.makeText(this@RingActivity, "合格。おはよう。", Toast.LENGTH_LONG).show()
-          finish()
-        } else {
-          Toast.makeText(this@RingActivity, "コードが違う。まだ起きてない扱い。", Toast.LENGTH_LONG).show()
-          codeInput.setText("")
-        }
-      }
-    }
-    root.addView(stop)
 
     val emergency = Button(this).apply {
       text = "緊急停止（10秒長押し）"
@@ -155,6 +129,6 @@ class RingActivity : Activity() {
 
   @Deprecated("Back must not dismiss the ringing screen")
   override fun onBackPressed() {
-    // Intentionally ignored: proof code or emergency stop only.
+    // Intentionally ignored: remote proof stop or emergency stop only.
   }
 }

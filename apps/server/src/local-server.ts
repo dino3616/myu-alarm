@@ -1,9 +1,9 @@
 // myu-alarm remote-stop server: HTTPS long-polling, no Firebase.
 //
-// The app long-polls while ringing; みゅ posts a signed stop command after
-// judging the wake-up photo. The command carries the existing HMAC stop
-// code, so even if the URL leaks, a third party cannot stop the alarm
-// (they don't hold STOP_SECRET). Tokens below only gate spam/DoS.
+// The app long-polls while ringing; みゅ posts an ECDSA-signed stop
+// command after judging the wake-up photo. Even if the URL leaks, a
+// third party cannot stop the alarm (they don't hold the private key).
+// Tokens below only gate spam/DoS.
 //
 // Env:
 //   PORT              listen port (default 8787, localhost only)
@@ -22,7 +22,7 @@ import {
   MAX_LONG_POLL_SEC,
   MAX_REQUEST_BODY_BYTES,
   SESSION_ID_PATTERN,
-  STOP_CODE_PATTERN,
+  sanitizeStopCommand,
   STOP_COMMAND_TTL_MS,
   sanitizeSetCommand,
   type SetCommand,
@@ -47,7 +47,9 @@ interface StoredSetCommand extends SetCommand {
 }
 
 interface StoredStopCommand {
-  code: string;
+  nonce: string;
+  ts: number;
+  sig: string;
   createdAt: number;
   ackedAt: number | null;
 }
@@ -160,7 +162,7 @@ function waitFor(key: string, ms: number, req: IncomingMessage): Promise<void> {
 
 function stopCommand(sessionId: string): StoredStopCommand | undefined {
   const cmd = commands[sessionId];
-  if (!cmd || Array.isArray(cmd) || !("code" in cmd)) return undefined;
+  if (!cmd || Array.isArray(cmd) || !("sig" in cmd)) return undefined;
   const stored = cmd as StoredStopCommand;
   if (Date.now() - (stored.createdAt || 0) >= STOP_COMMAND_TTL_MS) {
     delete commands[sessionId];
@@ -240,11 +242,10 @@ const server = createServer(async (req, res) => {
       if (!tokenOk(req, ADMIN_TOKEN)) return json(res, 401, { error: "unauthorized" });
       const body = await readBody(req);
       if (body === null) return json(res, 413, { error: "body too large" });
-      if (typeof body.code !== "string" || !STOP_CODE_PATTERN.test(body.code)) {
-        return json(res, 400, { error: "code must be 6 digits" });
-      }
+      const stop = sanitizeStopCommand(body);
+      if (!stop) return json(res, 400, { error: "invalid stop command" });
       const stored: StoredStopCommand = {
-        code: body.code,
+        ...stop,
         createdAt: Date.now(),
         ackedAt: null,
       };
@@ -269,13 +270,13 @@ const server = createServer(async (req, res) => {
         res.writeHead(204, { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
         return res.end();
       }
-      const stop: StopCommand = { type: "stop", session: sessionId, code: cmd.code };
+      const stop: StopCommand = { type: "stop", session: sessionId, nonce: cmd.nonce, ts: cmd.ts, sig: cmd.sig };
       return json(res, 200, stop);
     }
 
     if (action === "ack" && req.method === "POST") {
       if (!tokenOk(req, DEVICE_TOKEN)) return json(res, 401, { error: "unauthorized" });
-      // Delete on ack: a stop code must not stay replayable/stored.
+      // Delete on ack: a stop command must not stay replayable/stored.
       if (stopCommand(sessionId)) {
         delete commands[sessionId];
         persist();

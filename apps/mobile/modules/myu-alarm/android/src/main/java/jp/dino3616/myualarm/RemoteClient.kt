@@ -9,10 +9,10 @@ import java.util.Calendar
 /**
  * HTTPS long-polling client for みゅ's remote commands. No Firebase.
  *
- * Transport: the app polls みゅ's self-hosted server (server/ in this repo)
- * through whatever HTTPS tunnel fronts it. Commands are HMAC-signed with
- * the stop secret, so the tunnel/URL leaking does not let a third party
- * set or stop alarms. Network failure always fails safe: the alarm keeps
+ * Transport: the app polls みゅ's server (apps/server in this repo).
+ * Commands are ECDSA-signed (private key on みゅ's machine only; the
+ * app verifies with the embedded public key), so the URL leaking does
+ * not let a third party set or stop alarms. Network failure always fails safe: the alarm keeps
  * ringing, and a set command is simply retried on the next poll.
  */
 object RemoteClient {
@@ -65,8 +65,10 @@ object RemoteClient {
         200 -> {
           val json = JSONObject(text)
           val cmdSession = json.optString("session")
-          val stopCode = json.optString("code")
-          if (cmdSession == session && StopCode.verify(session, stopCode)) {
+          val nonce = json.optString("nonce")
+          val ts = json.optLong("ts")
+          val sig = json.optString("sig")
+          if (cmdSession == session && CommandAuth.verifyStop(session, nonce, ts, sig)) {
             notePoll(c, "stop received")
             AlarmScheduler.proofStop(c)
             runCatching { request(c, "POST", "/sessions/$session/ack", "{}") }
@@ -97,8 +99,8 @@ object RemoteClient {
    *    same time already waiting updates that alarm).
    *  - "delete": remove waiting alarms at hour:minute.
    *  - "disable": disable waiting alarms at hour:minute.
-   * Applies only when the HMAC signature verifies, the timestamp is
-   * fresh, and the nonce is new. The resident service long-polls
+   * Applies only when the ECDSA signature verifies, the timestamp is
+   * fresh, and the nonce was not seen before (last 32 remembered). The resident service long-polls
    * continuously: APPLIED and NO_COMMAND (the server held the request
    * for the full wait) both re-poll immediately, so a command is
    * applied within about a second of みゅ sending it. ERROR backs off.
@@ -122,7 +124,7 @@ object RemoteClient {
           val applied = when (type) {
             "delete", "disable" -> {
               val payload = "$type:$hour:$minute:$nonce:$ts"
-              if (!fresh || nonce == since || !StopCode.verifyPayload(payload, sig)) {
+              if (!fresh || nonce in Prefs.seenNonces(c) || !CommandAuth.verifyPayload(payload, sig)) {
                 false
               } else {
                 val n = if (type == "delete") {
@@ -140,7 +142,7 @@ object RemoteClient {
               val window = j.optInt("window", Prefs.guardWindowMin(c))
               val inactive = j.optInt("inactive", Prefs.guardInactivityMin(c))
               val payload = "set:$hour:$minute:$fade:$guard:$window:$inactive:$nonce:$ts"
-              if (!fresh || nonce == since || !StopCode.verifyPayload(payload, sig)) {
+              if (!fresh || nonce in Prefs.seenNonces(c) || !CommandAuth.verifyPayload(payload, sig)) {
                 false
               } else {
                 // Per-alarm snapshot: do not mutate global defaults,
@@ -160,6 +162,7 @@ object RemoteClient {
           // continuous long-polling it would otherwise be returned
           // again immediately and block the queue (busy loop).
           Prefs.put(c, Prefs.KEY_LAST_SET_NONCE, nonce)
+          Prefs.rememberNonce(c, nonce)
           runCatching { request(c, "POST", "/commands/set/ack", "{\"nonce\":\"$nonce\"}") }
           if (!applied) notePoll(c, "invalid command dropped")
           PollOutcome.APPLIED

@@ -1,10 +1,10 @@
 // Shared helpers for the みゅ-side admin CLIs (send-set / send-stop /
-// send-delete / send-stop-push). Run with bun from apps/server:
+// send-delete / generate-signing-key). Run with bun from apps/server:
 //   bun tools/send-set.ts <hour> <minute>
 //
-// Secrets live directly under apps/server (.env, STOP_SECRET.txt) and
+// Secrets live directly under apps/server (.env, .signing-key.pem) and
 // are never printed.
-import { createHmac, randomBytes } from "node:crypto";
+import { createSign, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,18 +22,14 @@ export function readEnv(): Record<string, string> {
   return out;
 }
 
-export function readStopSecret(): string {
-  return readFileSync(join(SERVER_ROOT, "STOP_SECRET.txt"), "utf8").trim();
-}
-
-export function hmacHex(secret: string, payload: string): string {
-  return createHmac("sha256", secret).update(payload).digest("hex");
-}
-
-/** 6-digit stop code for a session (same algorithm as the app). */
-export function stopCode(secret: string, session: string): string {
-  const mac = createHmac("sha256", secret).update(session).digest();
-  return String(mac.readUInt32BE(0) % 1_000_000).padStart(6, "0");
+/**
+ * Sign a canonical command payload with the ECDSA P-256 private key.
+ * The app verifies with the embedded public key only; the private key
+ * never leaves this machine. Signature is DER, base64url.
+ */
+export function signPayload(payload: string): string {
+  const pem = readFileSync(join(SERVER_ROOT, ".signing-key.pem"), "utf8");
+  return createSign("SHA256").update(payload).sign(pem).toString("base64url");
 }
 
 /** 16 hex chars, like Python's secrets.token_hex(8). */

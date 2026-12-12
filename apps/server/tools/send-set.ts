@@ -8,8 +8,10 @@
 // Usage: bun tools/send-set.ts <hour> <minute> [--fade 30] [--guard 1]
 //        [--window 60] [--inactive 15]
 // The resident service in the app polls once a minute and applies it after
-// verifying the HMAC signature. Secret values are never printed.
-import { hmacHex, intArg, newNonce, parseArgs, postAdmin, readStopSecret } from "./common.ts";
+// verifying the ECDSA signature. Secret values are never printed.
+import { setPayload } from "@myu-alarm/shared";
+
+import { intArg, newNonce, parseArgs, postAdmin, signPayload } from "./common.ts";
 
 const USAGE =
   "Usage: bun tools/send-set.ts <hour> <minute> [--fade 30] [--guard 1] [--window 60] [--inactive 15]";
@@ -30,11 +32,9 @@ const guard = intArg(options.get("guard") ?? "1", "--guard", USAGE);
 const windowMin = intArg(options.get("window") ?? "60", "--window", USAGE);
 const inactive = intArg(options.get("inactive") ?? "15", "--inactive", USAGE);
 
-const secret = readStopSecret();
 const nonce = newNonce();
 const ts = Date.now();
-const payload = `set:${hour}:${minute}:${fade}:${guard}:${windowMin}:${inactive}:${nonce}:${ts}`;
-const sig = hmacHex(secret, payload);
+const sig = signPayload(setPayload({ hour, minute, fade, guard, window: windowMin, inactive, nonce, ts }));
 const body = {
   hour,
   minute,

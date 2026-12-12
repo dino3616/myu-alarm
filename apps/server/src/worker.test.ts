@@ -77,7 +77,7 @@ describe("worker", () => {
       req("/commands/set", {
         method: "POST",
         token: DEVICE,
-        body: { hour: 8, minute: 0, nonce: "n", ts: 1, sig: "a".repeat(64) },
+        body: { hour: 8, minute: 0, nonce: "n", ts: 1, sig: "a".repeat(96) },
       }),
       env,
     );
@@ -86,7 +86,7 @@ describe("worker", () => {
 
   test("set -> get -> ack drains the queue", async () => {
     const { env } = setup();
-    const command = { hour: 8, minute: 0, fade: 30, nonce: "nonce-1", ts: 123, sig: "a".repeat(64) };
+    const command = { hour: 8, minute: 0, fade: 30, nonce: "nonce-1", ts: 123, sig: "a".repeat(96) };
 
     const posted = await worker.fetch(
       req("/commands/set", { method: "POST", token: ADMIN, body: command }),
@@ -122,7 +122,7 @@ describe("worker", () => {
       req(`/sessions/${session}/stop`, {
         method: "POST",
         token: ADMIN,
-        body: { code: "123456" },
+        body: { nonce: "stop-nonce-1", ts: 123, sig: "s".repeat(96) },
       }),
       env,
     );
@@ -134,7 +134,13 @@ describe("worker", () => {
       env,
     );
     expect(got.status).toBe(200);
-    expect(await got.json()).toEqual({ type: "stop", session, code: "123456" });
+    expect(await got.json()).toEqual({
+      type: "stop",
+      session,
+      nonce: "stop-nonce-1",
+      ts: 123,
+      sig: "s".repeat(96),
+    });
 
     const acked = await worker.fetch(
       req(`/sessions/${session}/ack`, { method: "POST", token: DEVICE, body: {} }),
@@ -143,7 +149,7 @@ describe("worker", () => {
     expect(acked.status).toBe(200);
     expect(await acked.json()).toEqual({ ok: true });
 
-    // Ack deletes the record: the stop code must not stay replayable.
+    // Ack deletes the record: the stop command must not stay replayable.
     expect(map.get(`session:${session}`)).toBeUndefined();
     const afterAck = await worker.fetch(
       req(`/sessions/${session}/command?wait=0`, { token: DEVICE }),
@@ -154,7 +160,7 @@ describe("worker", () => {
 
   test("invalid set commands are rejected, unknown fields stripped", async () => {
     const { env } = setup();
-    const base = { hour: 8, minute: 0, nonce: "n1", ts: 123, sig: "b".repeat(64) };
+    const base = { hour: 8, minute: 0, nonce: "n1", ts: 123, sig: "b".repeat(96) };
     for (const bad of [
       { ...base, hour: 24 },
       { ...base, minute: -1 },
@@ -190,7 +196,7 @@ describe("worker", () => {
       minute: 0,
       nonce,
       ts: 123,
-      sig: "c".repeat(64),
+      sig: "c".repeat(96),
     });
     const [a, b] = await Promise.all([
       worker.fetch(req("/commands/set", { method: "POST", token: ADMIN, body: mk("cc-1") }), env),
@@ -211,7 +217,7 @@ describe("worker", () => {
       req("/commands/set", {
         method: "POST",
         token: ADMIN,
-        body: { hour: 8, minute: 0, nonce: "big", ts: 1, sig: "d".repeat(64), pad: "x".repeat(20000) },
+        body: { hour: 8, minute: 0, nonce: "big", ts: 1, sig: "d".repeat(96), pad: "x".repeat(20000) },
       }),
       env,
     );
@@ -223,12 +229,22 @@ describe("worker", () => {
   test("expired stop command is dropped", async () => {
     const { map, env } = setup();
     map.set("session:ABC234", {
-      code: "123456",
+      nonce: "old",
+      ts: 1,
+      sig: "s".repeat(96),
       createdAt: Date.now() - 25 * 3600 * 1000,
       ackedAt: null,
     });
     const res = await worker.fetch(req("/sessions/ABC234/command?wait=0", { token: DEVICE }), env);
     expect(res.status).toBe(204);
     expect(map.get("session:ABC234")).toBeUndefined();
+  });
+  test("rate limiter binding caps floods with 429", async () => {
+    const { env } = setup();
+    env.RATE_LIMITER = {
+      limit: async () => ({ success: false }),
+    } as unknown as RateLimit;
+    const res = await worker.fetch(req("/healthz"), env);
+    expect(res.status).toBe(429);
   });
 });

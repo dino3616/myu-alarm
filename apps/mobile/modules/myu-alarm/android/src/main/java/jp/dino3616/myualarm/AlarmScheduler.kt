@@ -31,6 +31,7 @@ object AlarmScheduler {
   const val ACTION_GUARD = "jp.dino3616.myualarm.GUARD"
   const val EXTRA_ALARM_ID = "alarm_id"
 
+  const val MAX_ALARMS = 20
   private const val SLOT_MAIN = 0
   private const val SLOT_BACKUP_BASE = 1 // 1,2,3
   private const val SLOT_GUARD = 4
@@ -80,6 +81,12 @@ object AlarmScheduler {
       AlarmStore.save(c, alarms)
       scheduleRecord(c, existing)
       return existing
+    }
+    // Cap total alarms: an unauthenticated deep link (or a buggy
+    // client) must not grow the list without bound.
+    val active = alarms.count { it.state == AlarmRecord.STATE_WAITING || it.state == AlarmRecord.STATE_QUEUED }
+    if (active >= MAX_ALARMS) {
+      return alarms.first { it.state == AlarmRecord.STATE_WAITING || it.state == AlarmRecord.STATE_QUEUED }
     }
     val rec = AlarmRecord(
       id = AlarmStore.newId(),
@@ -212,7 +219,7 @@ object AlarmScheduler {
           }
         GuardService.stop(c)
         rec.state = AlarmRecord.STATE_RINGING
-        rec.sessionId = StopCode.newSessionId()
+        rec.sessionId = CommandAuth.newSessionId()
         rec.ringStart = System.currentTimeMillis()
         rec.guardWatchUntil = 0L
         AlarmStore.save(c, alarms)

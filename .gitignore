@@ -46,3 +46,5 @@ apps/server/connect-link.txt
 apps/mobile/plugins/dist/
 .turbo/
 apps/mobile/metro.config.js
+
+**/.signing-key.pem

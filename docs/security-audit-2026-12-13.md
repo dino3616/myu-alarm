@@ -216,3 +216,12 @@ oxlint / @cloudflare/workers-types / @types/bun。モバイル側は Expo 系
 - device トークンの暗号化保管、`connect-widget.html` の扱い（P2）
 - `wrangler.jsonc` のリポジトリ化と observability 有効化（P3）
 - レガシー Expo Push 停止経路の削除（P3）
+
+## 追記: 提案の実施（2026-12-13、互換性破壊を許可）
+
+上記「提案に留めたもの」は docs/adr-0002-command-signing.md の通り実施済み:
+deep link 分離＋確認＋アラーム上限、ECDSA 非対称署名化（手入力コード廃止）、
+Workers rate-limiting binding、device トークンの Keystore 暗号化保管と
+ローテーション、connect-widget.html 削除、wrangler.jsonc リポジトリ化
+（observability 有効）、レガシー Expo Push 経路削除、nonce 履歴32件、
+allowBackup=false。残課題はカスタムドメイン＋WAF と依存スキャンのみ。

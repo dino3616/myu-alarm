@@ -18,7 +18,7 @@ import jp.dino3616.myualarm.AlarmScheduler
 import jp.dino3616.myualarm.AlarmStore
 import jp.dino3616.myualarm.Prefs
 import jp.dino3616.myualarm.ResidentService
-import jp.dino3616.myualarm.StopCode
+import jp.dino3616.myualarm.CommandAuth
 
 class MyuAlarmModule : Module() {
   private val context: Context
@@ -150,8 +150,13 @@ class MyuAlarmModule : Module() {
       AlarmScheduler.cancelMain(context)
     }
 
-    Function("verifyAndStop") { code: String ->
-      val ok = StopCode.verify(AlarmStore.ringing(context)?.sessionId, code)
+    // Signed stop (deep link myualarm://stop?session&nonce&ts&sig).
+    // There is no manual stop code anymore: with asymmetric signing
+    // the app cannot verify a short code offline.
+    Function("verifySignedStop") { session: String, nonce: String, ts: Long, sig: String ->
+      val ringing = AlarmStore.ringing(context)?.sessionId
+      val ok = ringing != null && ringing == session &&
+        CommandAuth.verifyStop(session, nonce, ts, sig)
       if (ok) AlarmScheduler.proofStop(context)
       ok
     }
@@ -159,7 +164,9 @@ class MyuAlarmModule : Module() {
     Function("getRemoteConfig") {
       mapOf(
         "serverUrl" to Prefs.serverUrl(context),
-        "deviceToken" to Prefs.deviceToken(context),
+        // The device token itself never crosses into JS; only whether
+        // one is stored (it is Keystore-encrypted at rest in Prefs).
+        "hasDeviceToken" to Prefs.deviceToken(context).isNotEmpty(),
         "residentEnabled" to Prefs.residentEnabled(context),
         "lastPollAtMillis" to Prefs.lastPollAt(context),
         "lastPollStatus" to Prefs.lastPollStatus(context),
@@ -168,7 +175,7 @@ class MyuAlarmModule : Module() {
 
     Function("setRemoteConfig") { cfg: Map<String, Any> ->
       (cfg["serverUrl"] as? String)?.let { Prefs.put(context, Prefs.KEY_SERVER_URL, it.trim()) }
-      (cfg["deviceToken"] as? String)?.let { Prefs.put(context, Prefs.KEY_DEVICE_TOKEN, it.trim()) }
+      (cfg["deviceToken"] as? String)?.let { if (it.isNotBlank()) Prefs.putDeviceToken(context, it.trim()) }
       (cfg["residentEnabled"] as? Boolean)?.let {
         Prefs.put(context, Prefs.KEY_RESIDENT_ENABLED, it)
         if (it) ResidentService.start(context) else ResidentService.stop(context)

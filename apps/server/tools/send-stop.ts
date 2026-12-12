@@ -2,10 +2,13 @@
 // Post a signed remote-stop command to the myu-alarm server (Cloudflare Workers).
 //
 // Usage: bun tools/send-stop.ts <session-id>
-// Reads STOP_SECRET.txt and .env (ADMIN_TOKEN) from apps/server. Secret
-// values are never printed. The app long-polls the server and verifies
-// the code.
-import { postAdmin, readStopSecret, stopCode } from "./common.ts";
+// Signs `stop:<session>:<nonce>:<ts>` with the ECDSA private key
+// (apps/server/.signing-key.pem). The app long-polls the server and
+// verifies the signature with its embedded public key. Secret values
+// are never printed.
+import { stopPayload } from "@myu-alarm/shared";
+
+import { newNonce, postAdmin, signPayload } from "./common.ts";
 
 const USAGE = "Usage: bun tools/send-stop.ts <session-id>";
 
@@ -15,6 +18,7 @@ if (argv.length !== 1) {
   process.exit(2);
 }
 const session = (argv[0] ?? "").trim().toUpperCase();
-const secret = readStopSecret();
-const code = stopCode(secret, session);
-await postAdmin(`/sessions/${session}/stop`, { code });
+const nonce = newNonce();
+const ts = Date.now();
+const sig = signPayload(stopPayload({ session, nonce, ts }));
+await postAdmin(`/sessions/${session}/stop`, { nonce, ts, sig });

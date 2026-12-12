@@ -1,7 +1,7 @@
 // myu-alarm remote-command server on Cloudflare Workers.
 //
 // Same API as local-server.ts (localhost version):
-//   POST /sessions/:id/stop        (admin)  register signed stop code
+//   POST /sessions/:id/stop        (admin)  register signed stop command
 //   GET  /sessions/:id/command     (device) long-poll for stop command
 //   POST /sessions/:id/ack         (device)
 //   POST /commands/set             (admin)  register signed set command
@@ -17,7 +17,8 @@
 // (resident polling is 1 req/min; ringing polls are 25s long-polls).
 //
 // Auth: ADMIN_TOKEN / DEVICE_TOKEN are Worker secrets. Commands
-// themselves are HMAC-signed with STOP_SECRET (verified in the app),
+// themselves are ECDSA-signed (private key on みゅ's machine only,
+// verified in the app against the embedded public key),
 // so a leaked URL alone cannot set or stop an alarm. See
 // docs/security-audit-2026-12-13.md for the threat model.
 import {
@@ -26,7 +27,7 @@ import {
   MAX_LONG_POLL_SEC,
   MAX_REQUEST_BODY_BYTES,
   SESSION_ID_PATTERN,
-  STOP_CODE_PATTERN,
+  sanitizeStopCommand,
   STOP_COMMAND_TTL_MS,
   sanitizeSetCommand,
   type SetCommand,
@@ -37,6 +38,9 @@ export interface Env {
   ADMIN_TOKEN?: string;
   DEVICE_TOKEN?: string;
   MAILBOX: DurableObjectNamespace;
+  /** Workers rate-limiting binding (wrangler.jsonc). Optional so local
+   * tests / older deploys without the binding still run. */
+  RATE_LIMITER?: RateLimit;
 }
 
 /** A queued set command (known fields only; see sanitizeSetCommand). */
@@ -46,7 +50,9 @@ export interface StoredSetCommand extends SetCommand {
 }
 
 export interface StoredStopCommand {
-  code: string;
+  nonce: string;
+  ts: number;
+  sig: string;
   createdAt: number;
   ackedAt: number | null;
 }
@@ -265,14 +271,12 @@ export class Mailbox {
     if (action === "stop" && req.method === "POST") {
       const body = await readJsonBody(req);
       if (body === null) return json(413, { error: "body too large" });
-      if (typeof body.code !== "string" || !STOP_CODE_PATTERN.test(body.code)) {
-        return json(400, { error: "code must be 6 digits" });
-      }
-      const code = body.code;
+      const stop = sanitizeStopCommand(body);
+      if (!stop) return json(400, { error: "invalid stop command" });
       return this.mutate(async () => {
         await this.pruneSessions(store);
         const stored: StoredStopCommand = {
-          code,
+          ...stop,
           createdAt: Date.now(),
           ackedAt: null,
         };
@@ -290,12 +294,12 @@ export class Mailbox {
         cmd = await this.freshStop(store, key);
       }
       if (!cmd) return noContent();
-      const stop: StopCommand = { type: "stop", session: sessionId, code: cmd.code };
+      const stop: StopCommand = { type: "stop", session: sessionId, nonce: cmd.nonce, ts: cmd.ts, sig: cmd.sig };
       return json(200, stop);
     }
 
     if (action === "ack" && req.method === "POST") {
-      // Delete on ack: a stop code must not stay replayable (or even
+      // Delete on ack: a stop command must not stay replayable (or even
       // stored) after the app has applied it.
       return this.mutate(async () => {
         await store.delete(key);
@@ -364,6 +368,12 @@ export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     try {
       const url = new URL(req.url);
+      if (env.RATE_LIMITER) {
+        const { success } = await env.RATE_LIMITER.limit({
+          key: req.headers.get("cf-connecting-ip") || "unknown",
+        });
+        if (!success) return json(429, { error: "too many requests" });
+      }
       if (url.pathname === "/healthz") {
         if (req.method !== "GET" && req.method !== "HEAD") {
           return json(405, { error: "method not allowed" });

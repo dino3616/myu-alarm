@@ -5,8 +5,8 @@
   "main": "index.ts",
   "scripts": {
     "android": "expo run:android",
-    "build:dev": "eas build --profile development --platform android",
-    "build:preview": "eas build --profile preview --platform android",
+    "build:dev": "bun run build:plugin && eas build --profile development --platform android",
+    "build:preview": "bun run build:plugin && eas build --profile preview --platform android",
     "check": "vp check",
     "dev": "vp dev",
     "dev:native": "expo start --dev-client",

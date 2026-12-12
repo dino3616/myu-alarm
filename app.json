@@ -1,0 +1,29 @@
+{
+  "expo": {
+    "android": {
+      "adaptiveIcon": { "backgroundColor": "#111111" },
+      "package": "jp.dino3616.myualarm",
+      "permissions": [
+        "android.permission.POST_NOTIFICATIONS",
+        "android.permission.USE_EXACT_ALARM",
+        "android.permission.SCHEDULE_EXACT_ALARM",
+        "android.permission.USE_FULL_SCREEN_INTENT",
+        "android.permission.FOREGROUND_SERVICE",
+        "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
+        "android.permission.VIBRATE",
+        "android.permission.WAKE_LOCK",
+        "android.permission.RECEIVE_BOOT_COMPLETED",
+        "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"
+      ]
+    },
+    "name": "みゅアラーム",
+    "newArchEnabled": true,
+    "orientation": "portrait",
+    "plugins": ["./plugins/withMyuAlarm.js"],
+    "scheme": "myualarm",
+    "slug": "myu-alarm",
+    "userInterfaceStyle": "dark",
+    "version": "0.2.0",
+    "web": { "bundler": "metro", "output": "single" }
+  }
+}

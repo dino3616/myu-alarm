@@ -1,0 +1,37 @@
+plugins {
+  id 'com.android.library'
+  id 'org.jetbrains.kotlin.android'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'jp.dino3616.myualarm'
+version = '0.2.0'
+
+// Stop-code secret is injected at build time only.
+// Local:  MYU_ALARM_STOP_SECRET=$(cat STOP_SECRET.txt) bun run android
+// EAS:    eas secret:create --name MYU_ALARM_STOP_SECRET --value <secret>
+// Never commit the secret. An empty secret makes every code verification fail,
+// which fails safe (the alarm keeps ringing) rather than open.
+def stopSecret = (System.getenv('MYU_ALARM_STOP_SECRET') ?: '').replace('"', '')
+
+android {
+  namespace 'jp.dino3616.myualarm'
+  defaultConfig {
+    minSdkVersion 26
+    buildConfigField 'String', 'STOP_SECRET', "\"${stopSecret}\""
+  }
+  buildFeatures {
+    buildConfig true
+  }
+  compileOptions {
+    sourceCompatibility JavaVersion.VERSION_17
+    targetCompatibility JavaVersion.VERSION_17
+  }
+  kotlinOptions {
+    jvmTarget = '17'
+  }
+}
+
+dependencies {
+  implementation project(':expo-modules-core')
+}

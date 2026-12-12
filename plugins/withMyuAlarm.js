@@ -1,0 +1,81 @@
+// Config plugin: injects the alarm permissions and native components
+// (full-screen RingActivity, foreground AlarmService, receivers)
+// into the generated AndroidManifest during `expo prebuild`.
+const { withAndroidManifest } = require("@expo/config-plugins");
+
+const PERMISSIONS = [
+  "android.permission.POST_NOTIFICATIONS",
+  "android.permission.USE_EXACT_ALARM",
+  "android.permission.SCHEDULE_EXACT_ALARM",
+  "android.permission.USE_FULL_SCREEN_INTENT",
+  "android.permission.FOREGROUND_SERVICE",
+  "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
+  "android.permission.VIBRATE",
+  "android.permission.WAKE_LOCK",
+  "android.permission.RECEIVE_BOOT_COMPLETED",
+  "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+];
+
+function ensurePermission(manifest, name) {
+  manifest["uses-permission"] = manifest["uses-permission"] ?? [];
+  const exists = manifest["uses-permission"].some((p) => p.$?.["android:name"] === name);
+  if (!exists) {
+    manifest["uses-permission"].push({ $: { "android:name": name } });
+  }
+}
+
+function ensureComponent(application, tag, name, attrs, intentFilter) {
+  application[tag] = application[tag] ?? [];
+  const exists = application[tag].some((c) => c.$?.["android:name"] === name);
+  if (exists) return;
+  const component = { $: { "android:name": name, ...attrs } };
+  if (intentFilter) {
+    component["intent-filter"] = [intentFilter];
+  }
+  application[tag].push(component);
+}
+
+function withMyuAlarm(config) {
+  return withAndroidManifest(config, (cfg) => {
+    const manifest = cfg.modResults.manifest;
+    for (const permission of PERMISSIONS) {
+      ensurePermission(manifest, permission);
+    }
+
+    const application = manifest.application?.[0];
+    if (!application) {
+      throw new Error("withMyuAlarm: no <application> in AndroidManifest");
+    }
+
+    ensureComponent(application, "activity", "jp.dino3616.myualarm.RingActivity", {
+      "android:exported": "false",
+      "android:excludeFromRecents": "true",
+      "android:launchMode": "singleInstance",
+      "android:showWhenLocked": "true",
+      "android:turnScreenOn": "true",
+    });
+
+    ensureComponent(application, "service", "jp.dino3616.myualarm.AlarmService", {
+      "android:exported": "false",
+      "android:foregroundServiceType": "mediaPlayback",
+    });
+
+    ensureComponent(application, "receiver", "jp.dino3616.myualarm.AlarmReceiver", {
+      "android:exported": "false",
+    });
+
+    ensureComponent(
+      application,
+      "receiver",
+      "jp.dino3616.myualarm.BootReceiver",
+      { "android:exported": "true" },
+      {
+        action: [{ $: { "android:name": "android.intent.action.BOOT_COMPLETED" } }],
+      },
+    );
+
+    return cfg;
+  });
+}
+
+module.exports = withMyuAlarm;

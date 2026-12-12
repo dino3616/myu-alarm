@@ -1,0 +1,5 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <!-- Permissions and components (RingActivity, AlarmService, receivers)
+       are injected by plugins/withMyuAlarm.js so they stay visible in
+       app.json / prebuild output. -->
+</manifest>

@@ -1,0 +1,49 @@
+# Secrets — committing any of these breaks the stop-code design
+STOP_SECRET.txt
+**/STOP_SECRET.txt
+release.keystore
+*.keystore
+.keystore_pass
+**/.keystore_pass
+.env
+.env.*
+
+# Dependencies / tooling
+node_modules/
+.expo/
+dist-web/
+web-build/
+
+# Generated native projects (expo prebuild / CNG)
+/apps/mobile/android/
+/apps/mobile/ios/
+
+# Build outputs
+build/
+*.apk
+*.aab
+
+# Misc
+.DS_Store
+*.log
+push-token.txt
+google-services.json
+*-service-account*.json
+*firebase-adminsdk*.json
+
+# Remote-command server local state
+apps/server/.env
+apps/server/state.json
+apps/server/*.log
+apps/server/*.pid
+apps/server/public-url.txt
+
+apps/server/connect-link.txt
+
+connect-widget.html
+apps/server/connect-link.txt
+.turbo/
+# NOTE: .easignore replaces .gitignore for EAS archives. It must keep
+# excluding secrets (above) while allowing the generated config plugin
+# (apps/mobile/plugins/dist/with-myu-alarm.js, built from TS source)
+# because Expo reads app config before install hooks run.

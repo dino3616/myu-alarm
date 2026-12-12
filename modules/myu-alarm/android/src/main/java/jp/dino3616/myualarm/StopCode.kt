@@ -1,5 +1,6 @@
 package jp.dino3616.myualarm
 
+import jp.dino3616.myualarm.core.BuildConfig
 import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
 import javax.crypto.Mac

@@ -15,7 +15,9 @@ version = '0.2.0'
 def stopSecret = (System.getenv('MYU_ALARM_STOP_SECRET') ?: '').replace('"', '')
 
 android {
-  namespace 'jp.dino3616.myualarm'
+  // Must differ from the app package (jp.dino3616.myualarm), otherwise the
+  // generated BuildConfig class collides with the app's in release dex merging.
+  namespace 'jp.dino3616.myualarm.core'
   defaultConfig {
     minSdkVersion 26
     versionCode 1

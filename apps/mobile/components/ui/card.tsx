@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 import { View } from "react-native";
 import { tv } from "tailwind-variants";
 
-import { cn } from "../../lib/utils";
+import { cn } from "cn";
 
 const cardVariants = tv({
   base: "rounded-2xl border border-line bg-surface p-5",

@@ -2,7 +2,7 @@ import { Pressable, Text } from "react-native";
 import { tv } from "tailwind-variants";
 import type { VariantProps } from "tailwind-variants";
 
-import { cn } from "../../lib/utils";
+import { cn } from "cn";
 
 // shadcn-style button: variants defined with tailwind-variants,
 // tokens from tailwind.config.ts. Friction placement (design.md):

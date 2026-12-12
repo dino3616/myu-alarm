@@ -1,18 +1,9 @@
-// Vite (vite-plus) serves the web preview and runs check/test tooling.
-// It does NOT bundle the native app: Expo native targets use Metro
-// (see metro.config.ts and README.md).
-import react from "@vitejs/plugin-react";
+// vite-plus is tooling only (check/test). There is no web preview:
+// the native app is bundled by Metro (see metro.config.ts).
 import { defineConfig } from "vite-plus";
 
 export default defineConfig({
-  plugins: [react()],
-  root: "src/web",
-  build: {
-    outDir: "../../dist-web",
-    emptyOutDir: true,
-  },
   test: {
-    // root is src/web; unit tests live in src/
-    include: ["../*.test.ts"],
+    include: ["src/*.test.ts"],
   },
 });

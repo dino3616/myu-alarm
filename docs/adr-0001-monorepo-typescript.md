@@ -63,7 +63,7 @@ docs/       設計ドキュメント・ADR
 - tools/*.py → apps/server/tools/*.ts（bunで実行。HMAC計算はWeb Crypto/node:crypto）
 - plugins/withMyuAlarm.js → apps/mobile/plugins/with-myu-alarm.ts
   Expo config pluginは実行時にrequireされるため、TSのままでは読めない場合は
-  ビルド時生成（dist、gitignore）+ eas-build-pre-installフックで生成する。
+  ビルド時生成（dist、gitignore）+ eas-build-post-installフックで生成する。
   生成物JSはリポジトリに置かない。
 - tailwind.config.js → tailwind.config.ts（Tailwind v3はjiti経由でTS設定可）
 - babel.config.js / metro.config.js: TS化可否を実機ビルドで検証し、

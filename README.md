@@ -41,7 +41,7 @@ Metro固定であり、ViteはWebターゲット用なので置き換えはで�
 bun/Viteでビルド・実行している。設定ファイル自体はTypeScript化済み
 （babel.config.ts / metro.config.ts / tailwind.config.ts）。
 config pluginもTS（plugins/with-myu-alarm.ts）で、Expoがrequire()で
-読むため生成物JS（plugins/dist/、gitignore）をeas-build-pre-installで作る。
+読むため生成物JS（plugins/dist/、gitignore）をeas-build-post-installで作る。
 リポジトリ内に手書きのJS（.js/.mjs/.cjs）は置かない。
 
 UIはNativeWind（Tailwind CSS v3）+ shadcnの構造・作法

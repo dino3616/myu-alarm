@@ -17,8 +17,8 @@
     "typecheck": "tsc --noEmit",
     "ios": "expo run:ios",
     "build": "vp build",
-    "eas-build-pre-install": "bun run build:plugin",
-    "build:plugin": "tsc plugins/with-myu-alarm.ts --module commonjs --target es2022 --moduleResolution node --esModuleInterop --skipLibCheck --outDir plugins/dist"
+    "build:plugin": "tsc plugins/with-myu-alarm.ts --module commonjs --target es2022 --moduleResolution node --esModuleInterop --skipLibCheck --outDir plugins/dist",
+    "eas-build-post-install": "bun run build:plugin"
   },
   "dependencies": {
     "@myu-alarm/shared": "workspace:*",

@@ -6,7 +6,7 @@ import type { ConfigPlugin } from "@expo/config-plugins";
 
 // Source is TypeScript; Expo loads config plugins via require(), so this
 // is compiled to plugins/dist/with-myu-alarm.js (gitignored) by
-// `bun run build:plugin`, wired into eas-build-pre-install.
+// `bun run build:plugin`, wired into eas-build-post-install.
 
 const PERMISSIONS = [
   "android.permission.POST_NOTIFICATIONS",

@@ -1,6 +1,6 @@
 // myu-alarm remote-command server on Cloudflare Workers.
 //
-// Same API as server.mjs (localhost version):
+// Same API as local-server.ts (localhost version):
 //   POST /sessions/:id/stop        (admin)  register signed stop code
 //   GET  /sessions/:id/command     (device) long-poll for stop command
 //   POST /sessions/:id/ack         (device)
@@ -19,36 +19,62 @@
 // Auth: ADMIN_TOKEN / DEVICE_TOKEN are Worker secrets. Commands
 // themselves are HMAC-signed with STOP_SECRET (verified in the app),
 // so a leaked URL alone cannot set or stop an alarm.
+import {
+  COMMAND_TTL_MS,
+  MAX_COMMAND_QUEUE,
+  MAX_LONG_POLL_SEC,
+  SESSION_ID_PATTERN,
+  STOP_CODE_PATTERN,
+  type SetCommand,
+  type StopCommand,
+} from "@myu-alarm/shared";
 
-const SESSION_RE = /^[A-Z2-9]{6}$/;
-const MAX_QUEUE = 50;
-const COMMAND_TTL_MS = 10 * 60 * 1000; // matches app-side freshness check
+export interface Env {
+  ADMIN_TOKEN?: string;
+  DEVICE_TOKEN?: string;
+  MAILBOX: DurableObjectNamespace;
+}
 
-async function loadQueue(store) {
-  let queue = (await store.get("commands")) || null;
+/**
+ * A queued set command. Extra fields sent by the admin tool (e.g.
+ * `type: "delete"`) are preserved verbatim and forwarded to the app,
+ * so the index signature stays open.
+ */
+export interface StoredSetCommand extends SetCommand {
+  createdAt: number;
+  [key: string]: unknown;
+}
+
+export interface StoredStopCommand {
+  code: string;
+  createdAt: number;
+  ackedAt: number | null;
+}
+
+async function loadQueue(store: DurableObjectStorage): Promise<StoredSetCommand[]> {
+  let queue = (await store.get<StoredSetCommand[]>("commands")) || null;
   if (!queue) {
     // Migrate the old single-slot command, if any.
-    const legacy = await store.get("set-command");
+    const legacy = await store.get<StoredSetCommand>("set-command");
     queue = legacy ? [legacy] : [];
     if (legacy) await store.delete("set-command");
   }
   const fresh = queue.filter((cmd) => Date.now() - (cmd.createdAt || 0) < COMMAND_TTL_MS);
-  return fresh.slice(-MAX_QUEUE);
+  return fresh.slice(-MAX_COMMAND_QUEUE);
 }
 
-async function saveQueue(store, queue) {
-  await store.put("commands", queue.slice(-MAX_QUEUE));
+async function saveQueue(store: DurableObjectStorage, queue: StoredSetCommand[]): Promise<void> {
+  await store.put("commands", queue.slice(-MAX_COMMAND_QUEUE));
 }
 
-function nextCommand(queue, since) {
+function nextCommand(queue: StoredSetCommand[], since: string): StoredSetCommand | null {
   if (queue.length === 0) return null;
   const idx = queue.findIndex((cmd) => cmd.nonce === since);
-  if (idx >= 0) return queue[idx + 1] || null;
-  return queue[0];
+  if (idx >= 0) return queue[idx + 1] ?? null;
+  return queue[0] ?? null;
 }
-const MAX_WAIT_SEC = 25;
 
-function tokenOk(req, expected) {
+function tokenOk(req: Request, expected: string | undefined): boolean {
   const got = (req.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
   if (!expected || got.length !== expected.length) return false;
   let diff = 0;
@@ -56,21 +82,27 @@ function tokenOk(req, expected) {
   return diff === 0;
 }
 
-function json(status, body) {
+function json(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: { "Content-Type": "application/json" },
   });
 }
 
-export class Mailbox {
-  constructor(ctx, env) {
-    this.ctx = ctx;
-    this.env = env;
-    this.waiters = new Map(); // key -> Set<resolve>
-  }
+async function readJsonBody(req: Request): Promise<Record<string, unknown>> {
+  const body: unknown = await req.json().catch(() => ({}));
+  return body && typeof body === "object" ? (body as Record<string, unknown>) : {};
+}
 
-  wake(key) {
+export class Mailbox {
+  private readonly waiters = new Map<string, Set<() => void>>(); // key -> resolvers
+
+  constructor(
+    private readonly ctx: DurableObjectState,
+    private readonly env: Env,
+  ) {}
+
+  private wake(key: string): void {
     const set = this.waiters.get(key);
     if (set) {
       for (const r of [...set]) r();
@@ -78,10 +110,10 @@ export class Mailbox {
     }
   }
 
-  waitFor(key, ms) {
+  private waitFor(key: string, ms: number): Promise<void> {
     if (ms <= 0) return Promise.resolve();
     return new Promise((resolve) => {
-      const set = this.waiters.get(key) || new Set();
+      const set = this.waiters.get(key) || new Set<() => void>();
       this.waiters.set(key, set);
       const done = () => {
         clearTimeout(timer);
@@ -93,7 +125,7 @@ export class Mailbox {
     });
   }
 
-  async fetch(req) {
+  async fetch(req: Request): Promise<Response> {
     const url = new URL(req.url);
     const store = this.ctx.storage;
 
@@ -103,13 +135,13 @@ export class Mailbox {
     // with since=<last applied nonce> and acks each applied command;
     // ack removes everything up to that nonce.
     if (url.pathname === "/commands/set" && req.method === "POST") {
-      const body = await req.json().catch(() => ({}));
+      const body = await readJsonBody(req);
       const { hour, minute, nonce, ts, sig } = body;
       if (!Number.isInteger(hour) || !Number.isInteger(minute) || !nonce || !ts || !sig) {
         return json(400, { error: "hour/minute/nonce/ts/sig required" });
       }
       const queue = await loadQueue(store);
-      queue.push({ ...body, createdAt: Date.now() });
+      queue.push({ ...body, createdAt: Date.now() } as StoredSetCommand);
       await saveQueue(store, queue);
       this.wake("set-command");
       return json(200, { ok: true, nonce, queued: queue.length });
@@ -118,7 +150,7 @@ export class Mailbox {
     if (url.pathname === "/commands/set" && req.method === "GET") {
       const since = url.searchParams.get("since") || "";
       const waitSec = Math.min(
-        MAX_WAIT_SEC,
+        MAX_LONG_POLL_SEC,
         Math.max(0, Number(url.searchParams.get("wait") || 25)),
       );
       const deadline = Date.now() + waitSec * 1000;
@@ -128,12 +160,12 @@ export class Mailbox {
         cmd = nextCommand(await loadQueue(store), since);
       }
       if (!cmd) return new Response(null, { status: 204 });
-      const { createdAt: _c, ...pub } = cmd;
+      const { createdAt: _createdAt, ...pub } = cmd;
       return json(200, pub);
     }
 
     if (url.pathname === "/commands/set/ack" && req.method === "POST") {
-      const body = await req.json().catch(() => ({}));
+      const body = await readJsonBody(req);
       const queue = await loadQueue(store);
       const idx = queue.findIndex((cmd) => cmd.nonce === body.nonce);
       if (idx >= 0) await saveQueue(store, queue.slice(idx + 1));
@@ -142,37 +174,44 @@ export class Mailbox {
 
     const m = url.pathname.match(/^\/sessions\/([^/]+)\/(stop|command|ack)$/);
     if (!m) return json(404, { error: "not found" });
-    const [, sessionId, action] = m;
-    if (!SESSION_RE.test(sessionId)) return json(400, { error: "bad session" });
+    const sessionId = m[1] ?? "";
+    const action = m[2] ?? "";
+    if (!SESSION_ID_PATTERN.test(sessionId)) return json(400, { error: "bad session" });
     const key = `session:${sessionId}`;
 
     if (action === "stop" && req.method === "POST") {
-      const body = await req.json().catch(() => ({}));
-      if (typeof body.code !== "string" || !/^\d{6}$/.test(body.code)) {
+      const body = await readJsonBody(req);
+      if (typeof body.code !== "string" || !STOP_CODE_PATTERN.test(body.code)) {
         return json(400, { error: "code must be 6 digits" });
       }
-      await store.put(key, { code: body.code, createdAt: Date.now(), ackedAt: null });
+      const stored: StoredStopCommand = {
+        code: body.code,
+        createdAt: Date.now(),
+        ackedAt: null,
+      };
+      await store.put(key, stored);
       this.wake(key);
       return json(200, { ok: true, session: sessionId });
     }
 
     if (action === "command" && req.method === "GET") {
       const waitSec = Math.min(
-        MAX_WAIT_SEC,
+        MAX_LONG_POLL_SEC,
         Math.max(0, Number(url.searchParams.get("wait") || 25)),
       );
       const deadline = Date.now() + waitSec * 1000;
-      let cmd = await store.get(key);
+      let cmd = await store.get<StoredStopCommand>(key);
       while (!cmd && Date.now() < deadline) {
         await this.waitFor(key, deadline - Date.now());
-        cmd = await store.get(key);
+        cmd = await store.get<StoredStopCommand>(key);
       }
       if (!cmd) return new Response(null, { status: 204 });
-      return json(200, { type: "stop", session: sessionId, code: cmd.code });
+      const stop: StopCommand = { type: "stop", session: sessionId, code: cmd.code };
+      return json(200, stop);
     }
 
     if (action === "ack" && req.method === "POST") {
-      const cmd = await store.get(key);
+      const cmd = await store.get<StoredStopCommand>(key);
       if (cmd) {
         cmd.ackedAt = Date.now();
         await store.put(key, cmd);
@@ -185,7 +224,7 @@ export class Mailbox {
 }
 
 export default {
-  async fetch(req, env) {
+  async fetch(req: Request, env: Env): Promise<Response> {
     const url = new URL(req.url);
     if (url.pathname === "/healthz") return json(200, { ok: true });
 

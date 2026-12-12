@@ -1,61 +1,57 @@
-#!/usr/bin/env python3
-"""Send a remote-stop push to myu-alarm via the Expo Push API.
+#!/usr/bin/env bun
+// Send a remote-stop push to myu-alarm via the Expo Push API.
+//
+// LEGACY: the current stop path is the server long-poll (send-stop.ts);
+// this Expo Push variant is kept (TypeScript port of the old Python
+// tool) only as a fallback for builds that still listen for pushes.
+//
+// Usage:
+//   bun tools/send-stop-push.ts <session-id> [--token ExponentPushToken[...]]
+//
+// The push token is read from --token, else from push-token.txt under
+// apps/server (legacy location: the repo root; both gitignored). The
+// stop code is derived from STOP_SECRET.txt (HMAC-SHA256, same
+// algorithm as the app) and never printed.
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { parseArgs, readStopSecret, SERVER_ROOT, stopCode } from "./common.ts";
 
-Usage:
-  python3 tools/send-stop-push.py <session-id> [--token ExponentPushToken[...]]
+const USAGE = "Usage: bun tools/send-stop-push.ts <session-id> [--token ExponentPushToken[...]]";
 
-The push token is read from --token, else from push-token.txt next to the
-project root (gitignored). The stop code is derived from STOP_SECRET.txt
-(HMAC-SHA256, same algorithm as the app) and never printed.
-"""
-import argparse
-import hashlib
-import hmac
-import json
-import pathlib
-import sys
-import urllib.request
+const { positionals, options } = parseArgs(process.argv.slice(2), { options: ["token"] }, USAGE);
+if (positionals.length !== 1) {
+  console.error(USAGE);
+  process.exit(2);
+}
+const session = positionals[0] ?? "";
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+const secret = readStopSecret();
+let token = typeof options.get("token") === "string" ? (options.get("token") as string) : "";
+if (!token) {
+  const candidates = [
+    join(SERVER_ROOT, "push-token.txt"),
+    join(SERVER_ROOT, "..", "..", "push-token.txt"), // legacy repo-root location
+  ];
+  const tokenFile = candidates.find((path) => existsSync(path));
+  if (!tokenFile) {
+    console.error("push token not found: pass --token or save it to push-token.txt");
+    process.exit(1);
+  }
+  token = readFileSync(tokenFile, "utf8").trim();
+}
 
-
-def stop_code(secret: str, session: str) -> str:
-    mac = hmac.new(secret.encode(), session.encode(), hashlib.sha256).digest()
-    return f"{int.from_bytes(mac[:4], 'big') % 1_000_000:06d}"
-
-
-def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("session")
-    ap.add_argument("--token", default=None)
-    args = ap.parse_args()
-
-    secret = (ROOT / "STOP_SECRET.txt").read_text().strip()
-    token = args.token
-    if not token:
-        token_file = ROOT / "push-token.txt"
-        if not token_file.exists():
-            print("push token not found: pass --token or save it to push-token.txt", file=sys.stderr)
-            return 1
-        token = token_file.read_text().strip()
-
-    payload = {
-        "to": token,
-        "title": "みゅアラーム",
-        "body": "起床証明合格。止めるね。",
-        "data": {"type": "stop", "session": args.session, "code": stop_code(secret, args.session)},
-        "priority": "high",
-    }
-    req = urllib.request.Request(
-        "https://exp.host/--/api/v2/push/send",
-        data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(req, timeout=30) as res:
-        body = json.loads(res.read())
-    print(json.dumps(body, ensure_ascii=False))
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+const payload = {
+  to: token,
+  title: "みゅアラーム",
+  body: "起床証明合格。止めるね。",
+  data: { type: "stop", session, code: stopCode(secret, session) },
+  priority: "high",
+};
+const res = await fetch("https://exp.host/--/api/v2/push/send", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(payload),
+  signal: AbortSignal.timeout(30_000),
+});
+const body: unknown = await res.json();
+console.log(JSON.stringify(body));

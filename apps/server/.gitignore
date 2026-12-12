@@ -1,0 +1,13 @@
+# Secrets / local state — never commit (root .gitignore still has the
+# pre-monorepo server/ paths; these cover apps/server directly).
+.env
+STOP_SECRET.txt
+connect-link.txt
+state.json
+push-token.txt
+public-url.txt
+*.log
+*.pid
+
+# Build output
+dist/

@@ -1,0 +1,21 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "exactOptionalPropertyTypes": true,
+    "noUncheckedIndexedAccess": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "types": ["@cloudflare/workers-types", "bun"],
+    // Resolve the workspace package to source so direct `tsc` / `bun test` /
+    // `bun build` in this package work without building packages/shared first
+    // (its package.json main/types point at dist/).
+    "paths": {
+      "@myu-alarm/shared": ["../../packages/shared/src/index.ts"]
+    }
+  },
+  "include": ["src", "tools"]
+}

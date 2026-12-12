@@ -13,7 +13,7 @@
 #   1. Cloudflare dashboard -> Zero Trust -> Networks -> Tunnels ->
 #      Create tunnel (Cloudflared), name it myu-alarm
 #   2. Public hostname: e.g. alarm.example.com -> http://localhost:8787
-#   3. Copy the tunnel token into server/.env as CLOUDFLARE_TUNNEL_TOKEN
+#   3. Copy the tunnel token into .env (apps/server/.env) as CLOUDFLARE_TUNNEL_TOKEN
 #      and the hostname as PUBLIC_URL=https://alarm.example.com
 #   4. Run this script; give the app PUBLIC_URL + DEVICE_TOKEN via
 #      myualarm://set?hour=8&minute=0&server=<PUBLIC_URL>&token=<DEVICE_TOKEN>
@@ -28,7 +28,7 @@ PORT="${PORT:-8787}"
 if curl -s --max-time 2 "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1; then
   echo "server already running"
 else
-  nohup node server.mjs >>server.log 2>&1 &
+  nohup bun run src/local-server.ts >>server.log 2>&1 &
   echo $! > server.pid
   sleep 1
 fi

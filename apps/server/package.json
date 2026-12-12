@@ -1,0 +1,19 @@
+{
+  "name": "@myu-alarm/server",
+  "version": "0.2.0",
+  "private": true,
+  "scripts": {
+    "build": "bun build src/worker.ts --target=browser --format=esm --outfile=dist/worker.js",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "lint": "oxlint src tools",
+    "test": "bun test src",
+    "dev:local": "bun run src/local-server.ts"
+  },
+  "dependencies": { "@myu-alarm/shared": "workspace:*" },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.0.0",
+    "@types/bun": "latest",
+    "oxlint": "latest",
+    "typescript": "~5.9.2"
+  }
+}

@@ -20,16 +20,21 @@
   "dependencies": {
     "expo": "~54.0.0",
     "expo-dev-client": "~6.0.0",
+    "expo-notifications": "~0.32.16",
+    "nativewind": "^4.2.7",
     "react": "19.1.0",
     "react-dom": "19.1.0",
     "react-native": "0.81.5",
-    "react-native-web": "^0.21.0"
+    "react-native-reanimated": "~4.1.0",
+    "react-native-web": "^0.21.0",
+    "react-native-worklets": "0.5.1"
   },
   "devDependencies": {
     "@types/react": "~19.1.0",
     "@types/react-dom": "~19.1.0",
     "@vitejs/plugin-react": "latest",
     "oxlint": "latest",
+    "tailwindcss": "^3.4.17",
     "typescript": "~5.9.2",
     "vite": "npm:@voidzero-dev/vite-plus-core@latest",
     "vite-plus": "latest"

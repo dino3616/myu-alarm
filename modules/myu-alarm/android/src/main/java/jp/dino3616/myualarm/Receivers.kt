@@ -16,6 +16,18 @@ class AlarmReceiver : BroadcastReceiver() {
         AlarmScheduler.scheduleBackups(c)
         startRinging(c)
       }
+      AlarmScheduler.ACTION_GUARD -> {
+        // Backstop check (GuardService normally handles this first).
+        val now = System.currentTimeMillis()
+        val watchUntil = Prefs.guardWatchUntil(c)
+        when {
+          watchUntil == 0L -> Unit
+          now >= watchUntil -> AlarmScheduler.confirmAwake(c)
+          now - Prefs.guardLastActivity(c) >= Prefs.guardInactivityMin(c) * 60_000L ->
+            AlarmScheduler.fireGuard(c)
+          else -> AlarmScheduler.scheduleGuardBackstop(c)
+        }
+      }
       AlarmScheduler.ACTION_BACKUP -> {
         if (Prefs.stopped(c)) return // proof stop already done
         if (Prefs.session(c).isEmpty()) {
@@ -42,6 +54,15 @@ class BootReceiver : BroadcastReceiver() {
     if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
     val next = Prefs.nextAlarm(c)
     val now = System.currentTimeMillis()
+    val watchUntil = Prefs.guardWatchUntil(c)
+    if (watchUntil > now) {
+      // Resume the snooze-guard watch after reboot. Boot itself is
+      // not user activity, so the inactivity clock keeps running.
+      GuardService.start(c)
+      AlarmScheduler.scheduleGuardBackstop(c)
+    } else if (watchUntil in 1..now && Prefs.stopped(c)) {
+      AlarmScheduler.fireGuard(c)
+    }
     if (next > now) {
       AlarmScheduler.scheduleMain(c, next)
     } else if (!Prefs.stopped(c) && Prefs.session(c).isNotEmpty()) {

@@ -7,6 +7,8 @@ export interface AlarmState {
   sessionId: string;
   stopped: boolean;
   ringing: boolean;
+  guardWatchUntilMillis: number;
+  guardLastActivityMillis: number;
 }
 
 export interface PermissionState {
@@ -25,6 +27,7 @@ interface MyuAlarmNativeModule {
   scheduleTest(): void;
   cancelAlarm(): void;
   verifyAndStop(code: string): boolean;
+  confirmAwake(): void;
   emergencyStop(): void;
   openNotificationSettings(): void;
   openExactAlarmSettings(): void;

@@ -2,6 +2,8 @@
   "expo": {
     "android": {
       "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-foreground.png",
+        "backgroundImage": "./assets/adaptive-background.png",
         "backgroundColor": "#111111"
       },
       "package": "jp.dino3616.myualarm",
@@ -21,9 +23,7 @@
     "name": "みゅアラーム",
     "newArchEnabled": true,
     "orientation": "portrait",
-    "plugins": [
-      "./plugins/withMyuAlarm.js"
-    ],
+    "plugins": ["./plugins/withMyuAlarm.js", "expo-notifications"],
     "scheme": "myualarm",
     "slug": "myu-alarm",
     "userInterfaceStyle": "dark",
@@ -37,6 +37,12 @@
         "projectId": "a8692e43-e0cc-42c7-af91-c2a6a81a80c4"
       }
     },
-    "owner": "shio3616"
+    "owner": "shio3616",
+    "icon": "./assets/icon.png",
+    "splash": {
+      "image": "./assets/splash.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#111111"
+    }
   }
 }

@@ -79,7 +79,7 @@ class RingActivity : Activity() {
       setOnClickListener {
         val input = codeInput.text.toString()
         if (StopCode.verify(Prefs.session(this@RingActivity), input)) {
-          AlarmScheduler.stopAll(this@RingActivity)
+          AlarmScheduler.proofStop(this@RingActivity)
           Toast.makeText(this@RingActivity, "合格。おはよう。", Toast.LENGTH_LONG).show()
           finish()
         } else {
@@ -126,6 +126,7 @@ class RingActivity : Activity() {
       .setPositiveButton("止める") { _, _ ->
         if (input.text.toString().trim() == "きょうはやすむ") {
           AlarmScheduler.stopAll(this)
+          AlarmScheduler.confirmAwake(this)
           finish()
         } else {
           Toast.makeText(this, "入力が違う。", Toast.LENGTH_LONG).show()

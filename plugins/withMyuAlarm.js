@@ -10,6 +10,7 @@ const PERMISSIONS = [
   "android.permission.USE_FULL_SCREEN_INTENT",
   "android.permission.FOREGROUND_SERVICE",
   "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
+  "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
   "android.permission.VIBRATE",
   "android.permission.WAKE_LOCK",
   "android.permission.RECEIVE_BOOT_COMPLETED",
@@ -69,6 +70,29 @@ function withMyuAlarm(config) {
       "android:exported": "false",
       "android:foregroundServiceType": "mediaPlayback",
     });
+
+    // Snooze-guard watch service (activity observation after proof stop).
+    const guardService = {
+      $: {
+        "android:name": "jp.dino3616.myualarm.GuardService",
+        "android:exported": "false",
+        "android:foregroundServiceType": "specialUse",
+      },
+      property: [
+        {
+          $: {
+            "android:name": "android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE",
+            "android:value": "snooze_guard_activity_watch",
+          },
+        },
+      ],
+    };
+    application.service = application.service ?? [];
+    if (
+      !application.service.some((c) => c.$?.["android:name"] === guardService.$["android:name"])
+    ) {
+      application.service.push(guardService);
+    }
 
     ensureComponent(application, "receiver", "jp.dino3616.myualarm.AlarmReceiver", {
       "android:exported": "false",

@@ -31,6 +31,10 @@ class MyuAlarmModule : Module() {
         "vibPattern" to Prefs.vibPattern(context),
         "earphoneOnly" to Prefs.earphoneOnly(context),
         "noEarphone" to Prefs.noEarphone(context),
+        "guardEnabled" to Prefs.guardEnabled(context),
+        "guardWindowMin" to Prefs.guardWindowMin(context),
+        "guardInactivityMin" to Prefs.guardInactivityMin(context),
+        "guardConfirmMode" to Prefs.guardConfirmMode(context),
       )
     }
 
@@ -46,6 +50,18 @@ class MyuAlarmModule : Module() {
       (settings["noEarphone"] as? Number)?.let {
         Prefs.put(context, Prefs.KEY_NO_EARPHONE, it.toInt())
       }
+      (settings["guardEnabled"] as? Boolean)?.let {
+        Prefs.put(context, Prefs.KEY_GUARD_ENABLED, it)
+      }
+      (settings["guardWindowMin"] as? Number)?.let {
+        Prefs.put(context, Prefs.KEY_GUARD_WINDOW_MIN, it.toInt().coerceIn(1, 480))
+      }
+      (settings["guardInactivityMin"] as? Number)?.let {
+        Prefs.put(context, Prefs.KEY_GUARD_INACTIVITY_MIN, it.toInt().coerceIn(1, 240))
+      }
+      (settings["guardConfirmMode"] as? Number)?.let {
+        Prefs.put(context, Prefs.KEY_GUARD_CONFIRM_MODE, it.toInt().coerceIn(0, 1))
+      }
     }
 
     Function("getState") {
@@ -54,6 +70,8 @@ class MyuAlarmModule : Module() {
         "sessionId" to Prefs.session(context),
         "stopped" to Prefs.stopped(context),
         "ringing" to (!Prefs.stopped(context) && Prefs.session(context).isNotEmpty()),
+        "guardWatchUntilMillis" to Prefs.guardWatchUntil(context),
+        "guardLastActivityMillis" to Prefs.guardLastActivity(context),
       )
     }
 
@@ -86,12 +104,17 @@ class MyuAlarmModule : Module() {
 
     Function("verifyAndStop") { code: String ->
       val ok = StopCode.verify(Prefs.session(context), code)
-      if (ok) AlarmScheduler.stopAll(context)
+      if (ok) AlarmScheduler.proofStop(context)
       ok
+    }
+
+    Function("confirmAwake") {
+      AlarmScheduler.confirmAwake(context)
     }
 
     Function("emergencyStop") {
       AlarmScheduler.stopAll(context)
+      AlarmScheduler.confirmAwake(context)
     }
 
     Function("openNotificationSettings") {

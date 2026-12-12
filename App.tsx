@@ -1,15 +1,10 @@
-import { useCallback, useState } from "react";
-import {
-  Alert,
-  Pressable,
-  ScrollView,
-  StyleSheet,
-  Switch,
-  Text,
-  TextInput,
-  View,
-} from "react-native";
+import Constants from "expo-constants";
+import * as Notifications from "expo-notifications";
+import { useCallback, useEffect, useState } from "react";
+import { Alert, Linking, ScrollView, Switch, Text, TextInput, View } from "react-native";
 
+import "./global.css";
+import { Button, Card, Chip, ChipRow, Note, SectionTitle } from "./components/ui";
 import MyuAlarm, { isNativeAvailable } from "./modules/myu-alarm";
 import type { AlarmState, PermissionState } from "./modules/myu-alarm";
 import {
@@ -17,35 +12,42 @@ import {
   DEFAULT_SETTINGS,
   FADE_OPTIONS,
   formatDateTime,
+  GUARD_INACTIVITY_OPTIONS,
+  GUARD_WINDOW_OPTIONS,
   nextTriggerMillis,
 } from "./src/alarmSettings";
 import type { AlarmSettings, VibPattern } from "./src/alarmSettings";
+import { parseRemoteSet, parseRemoteStop } from "./src/deepLink";
 
 const PATTERN_LABELS = ["一定", "短いパルス", "強弱の波"] as const;
 
-function Chip(props: { label: string; selected: boolean; onPress: () => void }) {
-  return (
-    <Pressable
-      onPress={props.onPress}
-      style={[styles.chip, props.selected ? styles.chipSelected : null]}
-    >
-      <Text style={[styles.chipText, props.selected ? styles.chipTextSelected : null]}>
-        {props.label}
-      </Text>
-    </Pressable>
-  );
+// Remote stop arrives as a push whose data carries the HMAC stop code.
+// The app verifies locally; only みゅ (secret holder) can issue it.
+Notifications.setNotificationHandler({
+  handleNotification: async () => ({
+    shouldShowBanner: true,
+    shouldShowList: true,
+    shouldPlaySound: false,
+    shouldSetBadge: false,
+  }),
+});
+
+type Phase = "ringing" | "guarding" | "waiting" | "idle";
+
+function phaseOf(state: AlarmState | null, now: number): Phase {
+  if (!state) return "idle";
+  if (state.sessionId && !state.stopped) return "ringing";
+  if (state.guardWatchUntilMillis > now) return "guarding";
+  if (state.nextAlarmMillis > now) return "waiting";
+  return "idle";
 }
 
-function ActionButton(props: { label: string; onPress: () => void; danger?: boolean }) {
-  return (
-    <Pressable
-      onPress={props.onPress}
-      style={[styles.button, props.danger ? styles.buttonDanger : null]}
-    >
-      <Text style={styles.buttonText}>{props.label}</Text>
-    </Pressable>
-  );
-}
+const PHASE_META: Record<Phase, { label: string; color: string }> = {
+  ringing: { label: "鳴動中・証明待ち", color: "#ff6b6b" },
+  guarding: { label: "二度寝監視中", color: "#4ecdc4" },
+  waiting: { label: "待機中", color: "#ffd166" },
+  idle: { label: "未設定", color: "#888888" },
+};
 
 export default function App() {
   const [settings, setSettings] = useState<AlarmSettings>(() =>
@@ -57,6 +59,9 @@ export default function App() {
   );
   const [hour, setHour] = useState("7");
   const [minute, setMinute] = useState("30");
+  const [stopCode, setStopCode] = useState("");
+  const [now, setNow] = useState(() => Date.now());
+  const [pushToken, setPushToken] = useState<string>("");
 
   const refresh = useCallback(() => {
     if (!MyuAlarm) return;
@@ -64,6 +69,98 @@ export default function App() {
     setState(MyuAlarm.getState());
     setPerms(MyuAlarm.getPermissions());
   }, []);
+
+  // 状態を定期的に読み直す。どの画面にいても状態と次アクションが見えるように。
+  useEffect(() => {
+    const native = MyuAlarm;
+    if (!native) return;
+    const timer = setInterval(() => {
+      setState(native.getState());
+      setNow(Date.now());
+    }, 2000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const tryRemoteStop = useCallback(
+    (session: string, code: string) => {
+      if (!MyuAlarm) return;
+      const current = MyuAlarm.getState();
+      if (current.sessionId && current.sessionId !== session) return;
+      if (MyuAlarm.verifyAndStop(code)) {
+        refresh();
+        Alert.alert("みゅが止めた", "起床証明合格。おはよう。");
+      }
+    },
+    [refresh],
+  );
+
+  // Push token (みゅに渡す) と遠隔停止pushの受信。
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const perm = await Notifications.requestPermissionsAsync();
+        if (!perm.granted) return;
+        const projectId = Constants.expoConfig?.extra?.eas?.projectId as string | undefined;
+        const token = await Notifications.getExpoPushTokenAsync(
+          projectId ? { projectId } : undefined,
+        );
+        if (!cancelled) setPushToken(token.data);
+      } catch {
+        // Token unavailable (e.g. FCM not configured): deep link stop still works.
+      }
+    })();
+    const onData = (data: Record<string, unknown> | undefined) => {
+      if (
+        data?.type === "stop" &&
+        typeof data.session === "string" &&
+        typeof data.code === "string"
+      ) {
+        tryRemoteStop(data.session, data.code);
+      }
+    };
+    const received = Notifications.addNotificationReceivedListener((n) =>
+      onData(n.request.content.data as Record<string, unknown>),
+    );
+    const responded = Notifications.addNotificationResponseReceivedListener((r) =>
+      onData(r.notification.request.content.data as Record<string, unknown>),
+    );
+    return () => {
+      cancelled = true;
+      received.remove();
+      responded.remove();
+    };
+  }, [tryRemoteStop]);
+
+  // Deep links: myualarm://set?... (遠隔セット) / myualarm://stop?... (遠隔停止)
+  useEffect(() => {
+    const handle = (url: string | null) => {
+      if (!url || !MyuAlarm) return;
+      const stop = parseRemoteStop(url);
+      if (stop) {
+        tryRemoteStop(stop.session, stop.code);
+        return;
+      }
+      const cmd = parseRemoteSet(url);
+      if (!cmd) return;
+      setHour(String(cmd.hour));
+      setMinute(String(cmd.minute).padStart(2, "0"));
+      if (Object.keys(cmd.patch).length > 0) {
+        const next = clampSettings({ ...clampSettings(MyuAlarm.getSettings()), ...cmd.patch });
+        setSettings(next);
+        MyuAlarm.setSettings(next);
+      }
+      const at = nextTriggerMillis(cmd.hour, cmd.minute);
+      MyuAlarm.scheduleAlarm(at);
+      refresh();
+      Alert.alert("リモートセット", `次回アラーム: ${formatDateTime(at)}`);
+    };
+    Linking.getInitialURL()
+      .then(handle)
+      .catch(() => {});
+    const sub = Linking.addEventListener("url", (e) => handle(e.url));
+    return () => sub.remove();
+  }, [refresh, tryRemoteStop]);
 
   const update = useCallback(
     (patch: Partial<AlarmSettings>) => {
@@ -93,42 +190,114 @@ export default function App() {
     Alert.alert("セットした", `次回アラーム: ${formatDateTime(at)}`);
   }, [hour, minute, refresh, requireNative]);
 
+  const phase = phaseOf(state, now);
+  const meta = PHASE_META[phase];
+  const permsMissing =
+    perms &&
+    (!perms.notifications ||
+      !perms.exactAlarm ||
+      !perms.fullScreenIntent ||
+      !perms.batteryOptimizationIgnored);
+
   return (
-    <ScrollView style={styles.root} contentContainerStyle={styles.content}>
-      <Text style={styles.title}>みゅアラーム</Text>
-      <Text style={styles.sub}>
-        起きた自撮りをみゅが判定して、合格コードを入れるまで鳴り続ける。
-      </Text>
+    <ScrollView className="flex-1 bg-ink" contentContainerClassName="p-5 pb-12">
+      <Text className="text-[32px] font-bold text-white">みゅアラーム</Text>
+      <Note>ベッドから抜け出した写真をみゅに送ると、みゅが遠隔で止める。</Note>
       {!isNativeAvailable ? (
-        <Text style={styles.warn}>
+        <Text className="mb-3 text-[13px] text-myu">
           ネイティブモジュール未接続（Web / Expo Go
           プレビュー）。アラームは開発ビルドでのみ鳴ります。
         </Text>
       ) : null}
 
-      <Text style={styles.heading}>起床時刻</Text>
-      <View style={styles.row}>
+      {/* 状態カード: 常に先頭。状態と次に起きることだけを大きく出す */}
+      <Card accent={meta.color}>
+        <Text className="text-[28px] font-bold" style={{ color: meta.color }}>
+          {meta.label}
+        </Text>
+        {phase === "ringing" && state ? (
+          <>
+            <Note>ベッドから抜け出した写真と、このセッションIDをみゅに送って。</Note>
+            <Text className="my-1 text-[44px] font-bold tracking-[4px] text-myu">
+              {state.sessionId}
+            </Text>
+            <Note>合格したらみゅが遠隔で止める。届かないときだけ下で手入力。</Note>
+            <TextInput
+              className="mt-2 rounded-xl bg-[#222222] py-3 text-center text-2xl tracking-[6px] text-white"
+              keyboardType="number-pad"
+              maxLength={6}
+              placeholder="停止コード（6桁）"
+              placeholderTextColor="#777777"
+              value={stopCode}
+              onChangeText={setStopCode}
+            />
+            <Button
+              label="コードで停止"
+              onPress={() => {
+                if (!requireNative() || !MyuAlarm) return;
+                if (MyuAlarm.verifyAndStop(stopCode.trim())) {
+                  setStopCode("");
+                  refresh();
+                  Alert.alert("止まった", "起床証明合格。おはよう。");
+                } else {
+                  Alert.alert("コードが違う", "鳴り続けるよ。写真とセッションIDをみゅに送って。");
+                }
+              }}
+            />
+          </>
+        ) : null}
+        {phase === "guarding" && state ? (
+          <>
+            <Note>
+              {formatDateTime(state.guardWatchUntilMillis)} まで監視中。スマホ操作が
+              {settings.guardInactivityMin}分観測できないと、もう一度鳴る。
+            </Note>
+            {settings.guardConfirmMode === 0 ? (
+              <Button
+                label="起きてる（監視を解除）"
+                variant="primary"
+                onPress={() => {
+                  MyuAlarm?.confirmAwake();
+                  refresh();
+                }}
+              />
+            ) : (
+              <Note>厳格モード: 無活動が続くと再証明が必要。</Note>
+            )}
+          </>
+        ) : null}
+        {phase === "waiting" && state ? (
+          <Note>次回アラーム: {formatDateTime(state.nextAlarmMillis)}</Note>
+        ) : null}
+        {phase === "idle" ? <Note>起床時刻をセットするか、みゅに任せて。</Note> : null}
+        {permsMissing ? (
+          <Text className="mt-2 text-[15px] font-semibold text-ring">
+            権限が足りない。このままだと鳴らない可能性がある。下の権限チェックを確認して。
+          </Text>
+        ) : null}
+      </Card>
+
+      {/* Alarm オブジェクト */}
+      <SectionTitle>アラーム</SectionTitle>
+      <View className="flex-row items-center gap-2">
         <TextInput
-          style={styles.timeInput}
+          className="w-[84px] rounded-xl bg-[#222222] py-2 text-center text-4xl text-white"
           keyboardType="number-pad"
           maxLength={2}
           value={hour}
           onChangeText={setHour}
         />
-        <Text style={styles.colon}>:</Text>
+        <Text className="text-[32px] text-white">:</Text>
         <TextInput
-          style={styles.timeInput}
+          className="w-[84px] rounded-xl bg-[#222222] py-2 text-center text-4xl text-white"
           keyboardType="number-pad"
           maxLength={2}
           value={minute}
           onChangeText={setMinute}
         />
       </View>
-      <Text style={styles.note}>
-        次回アラーム: {state ? formatDateTime(state.nextAlarmMillis) : "—"}
-      </Text>
-      <ActionButton label="この時刻にセット" onPress={schedule} />
-      <ActionButton
+      <Button label="この時刻にセット" variant="primary" onPress={schedule} />
+      <Button
         label="1分後にテスト鳴動"
         onPress={() => {
           if (requireNative()) {
@@ -137,17 +306,64 @@ export default function App() {
           }
         }}
       />
-      <ActionButton
+      <Button
         label="アラーム取消"
-        danger
+        variant="danger"
         onPress={() => {
           MyuAlarm?.cancelAlarm();
           refresh();
         }}
       />
 
-      <Text style={styles.heading}>フェードイン</Text>
-      <View style={styles.row}>
+      {/* Guard オブジェクト */}
+      <SectionTitle>二度寝ガード</SectionTitle>
+      <Note>
+        起床証明の後、スマホが実際に操作されているか監視する。操作が観測できないまま無活動が続くと二度寝の疑いで再鳴動し、再証明が必要。監視ウィンドウを活動ありで乗り切ったら起床完了。
+      </Note>
+      <View className="flex-row items-center justify-between">
+        <Text className="flex-1 pr-3 text-[15px] text-[#eeeeee]">二度寝ガード有効</Text>
+        <Switch value={settings.guardEnabled} onValueChange={(v) => update({ guardEnabled: v })} />
+      </View>
+      <Note>監視ウィンドウ</Note>
+      <ChipRow>
+        {GUARD_WINDOW_OPTIONS.map((min) => (
+          <Chip
+            key={min}
+            label={`${min}分`}
+            selected={settings.guardWindowMin === min}
+            onPress={() => update({ guardWindowMin: min })}
+          />
+        ))}
+      </ChipRow>
+      <Note>無活動の閾値</Note>
+      <ChipRow>
+        {GUARD_INACTIVITY_OPTIONS.map((min) => (
+          <Chip
+            key={min}
+            label={`${min}分`}
+            selected={settings.guardInactivityMin === min}
+            onPress={() => update({ guardInactivityMin: min })}
+          />
+        ))}
+      </ChipRow>
+      <Note>確認方式</Note>
+      <ChipRow>
+        <Chip
+          label="「起きてる」ボタンで解除"
+          selected={settings.guardConfirmMode === 0}
+          onPress={() => update({ guardConfirmMode: 0 })}
+        />
+        <Chip
+          label="厳格（再証明のみ）"
+          selected={settings.guardConfirmMode === 1}
+          onPress={() => update({ guardConfirmMode: 1 })}
+        />
+      </ChipRow>
+
+      {/* Settings オブジェクト */}
+      <SectionTitle>鳴り方</SectionTitle>
+      <Note>フェードイン</Note>
+      <ChipRow>
         {FADE_OPTIONS.map((sec) => (
           <Chip
             key={sec}
@@ -156,10 +372,9 @@ export default function App() {
             onPress={() => update({ fadeSec: sec })}
           />
         ))}
-      </View>
-
-      <Text style={styles.heading}>バイブの強さ: {settings.vibAmp}</Text>
-      <View style={styles.row}>
+      </ChipRow>
+      <Note>バイブの強さ: {settings.vibAmp}</Note>
+      <ChipRow>
         {[50, 100, 150, 200, 255].map((amp) => (
           <Chip
             key={amp}
@@ -168,9 +383,9 @@ export default function App() {
             onPress={() => update({ vibAmp: amp })}
           />
         ))}
-      </View>
-      <Text style={styles.heading}>バイブのパターン</Text>
-      <View style={styles.row}>
+      </ChipRow>
+      <Note>バイブのパターン</Note>
+      <ChipRow>
         {PATTERN_LABELS.map((label, i) => (
           <Chip
             key={label}
@@ -179,15 +394,15 @@ export default function App() {
             onPress={() => update({ vibPattern: i as VibPattern })}
           />
         ))}
-      </View>
-
-      <Text style={styles.heading}>イヤホン</Text>
-      <View style={styles.switchRow}>
-        <Text style={styles.label}>イヤホン接続時はイヤホン内のみで鳴らす</Text>
+      </ChipRow>
+      <View className="mt-4 flex-row items-center justify-between">
+        <Text className="flex-1 pr-3 text-[15px] text-[#eeeeee]">
+          イヤホン接続時はイヤホン内のみで鳴らす
+        </Text>
         <Switch value={settings.earphoneOnly} onValueChange={(v) => update({ earphoneOnly: v })} />
       </View>
-      <Text style={styles.note}>イヤホンが無いとき</Text>
-      <View style={styles.row}>
+      <Note>イヤホンが無いとき</Note>
+      <ChipRow>
         <Chip
           label="本体スピーカー"
           selected={settings.noEarphone === 0}
@@ -198,10 +413,20 @@ export default function App() {
           selected={settings.noEarphone === 1}
           onPress={() => update({ noEarphone: 1 })}
         />
-      </View>
+      </ChipRow>
 
-      <Text style={styles.heading}>権限チェック</Text>
-      <Text style={styles.note}>
+      {/* 遠隔停止のセットアップ */}
+      <SectionTitle>みゅとの接続</SectionTitle>
+      <Note>
+        遠隔停止pushを受け取るためのトークン。初回にこの値をみゅに渡すと、写真判定後にみゅが遠隔で止められる。
+      </Note>
+      <Text selectable className="rounded-xl bg-[#222222] p-3 text-[13px] text-myu">
+        {pushToken || "取得中…（取れない場合はdeep link停止が使える）"}
+      </Text>
+
+      {/* Permission オブジェクト */}
+      <SectionTitle>権限チェック</SectionTitle>
+      <Note>
         {perms
           ? [
               `通知: ${perms.notifications ? "OK" : "未許可"}`,
@@ -210,67 +435,22 @@ export default function App() {
               `バッテリー最適化除外: ${perms.batteryOptimizationIgnored ? "OK" : "未除外"}`,
             ].join("\n")
           : "ネイティブモジュール接続時に表示されます"}
-      </Text>
-      <ActionButton label="通知設定を開く" onPress={() => MyuAlarm?.openNotificationSettings()} />
-      <ActionButton
-        label="正確なアラーム設定を開く"
-        onPress={() => MyuAlarm?.openExactAlarmSettings()}
-      />
-      <ActionButton
+      </Note>
+      <Button label="通知設定を開く" onPress={() => MyuAlarm?.openNotificationSettings()} />
+      <Button label="正確なアラーム設定を開く" onPress={() => MyuAlarm?.openExactAlarmSettings()} />
+      <Button
         label="全画面表示の許可設定を開く"
         onPress={() => MyuAlarm?.openFullScreenIntentSettings()}
       />
-      <ActionButton
+      <Button
         label="バッテリー最適化の除外をリクエスト"
         onPress={() => MyuAlarm?.requestBatteryOptimizationExemption()}
       />
-      <ActionButton
+      <Button
         label="アプリ設定を開く（Xiaomi自動起動はここから）"
         onPress={() => MyuAlarm?.openAppSettings()}
       />
-      <ActionButton label="状態を再読み込み" onPress={refresh} />
+      <Button label="状態を再読み込み" onPress={refresh} />
     </ScrollView>
   );
 }
-
-const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: "#111111" },
-  content: { padding: 20, paddingBottom: 48 },
-  title: { color: "#ffffff", fontSize: 32, fontWeight: "700" },
-  sub: { color: "#bbbbbb", fontSize: 14, marginTop: 6, marginBottom: 12 },
-  warn: { color: "#ffd166", fontSize: 13, marginBottom: 12 },
-  heading: { color: "#ffffff", fontSize: 18, fontWeight: "600", marginTop: 24, marginBottom: 10 },
-  note: { color: "#bbbbbb", fontSize: 14, marginVertical: 8, lineHeight: 22 },
-  label: { color: "#eeeeee", fontSize: 15, flex: 1, paddingRight: 12 },
-  row: { flexDirection: "row", flexWrap: "wrap", gap: 8, alignItems: "center" },
-  switchRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
-  timeInput: {
-    backgroundColor: "#222222",
-    color: "#ffffff",
-    fontSize: 36,
-    textAlign: "center",
-    width: 84,
-    paddingVertical: 8,
-    borderRadius: 10,
-  },
-  colon: { color: "#ffffff", fontSize: 32 },
-  chip: {
-    borderColor: "#555555",
-    borderWidth: 1,
-    borderRadius: 999,
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-  },
-  chipSelected: { backgroundColor: "#ffd166", borderColor: "#ffd166" },
-  chipText: { color: "#eeeeee", fontSize: 15 },
-  chipTextSelected: { color: "#111111", fontWeight: "700" },
-  button: {
-    backgroundColor: "#2b2b2b",
-    borderRadius: 10,
-    paddingVertical: 13,
-    paddingHorizontal: 16,
-    marginTop: 10,
-  },
-  buttonDanger: { backgroundColor: "#4a1f1f" },
-  buttonText: { color: "#ffffff", fontSize: 16, textAlign: "center" },
-});

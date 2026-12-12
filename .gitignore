@@ -1,0 +1,18 @@
+# Secrets — committing any of these breaks the stop-code design
+STOP_SECRET.txt
+src/jp/dino3616/myualarm/Secret.java
+release.keystore
+*.keystore
+.keystore_pass
+
+# Build outputs
+build/
+*.apk
+*.aab
+
+# Expo / React Native (future migration)
+node_modules/
+.expo/
+android/
+ios/
+dist/

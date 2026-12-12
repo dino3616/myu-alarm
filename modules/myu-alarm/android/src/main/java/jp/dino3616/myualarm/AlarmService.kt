@@ -195,16 +195,24 @@ class AlarmService : Service() {
       var backoffMs = 2_000L
       while (ringing && AlarmStore.ringing(this) != null) {
         val session = AlarmStore.ringing(this)?.sessionId ?: ""
+        val startedAt = System.currentTimeMillis()
         val stopped = RemoteClient.pollStopOnce(this, session)
         if (stopped) break
-        // pollStopOnce long-polls up to 25s on success; on failure it
-        // returns fast, so back off instead of hammering.
-        try {
-          Thread.sleep(backoffMs)
-        } catch (e: InterruptedException) {
-          break
+        // A poll that was held by the server (long-poll) re-polls
+        // immediately, like the resident service, so the stop gap is
+        // one RTT. Only fast failures (offline / server error) back
+        // off. This runs on its own thread and endpoint, so it never
+        // contends with the resident set-command poll.
+        if (System.currentTimeMillis() - startedAt < 3_000) {
+          try {
+            Thread.sleep(backoffMs)
+          } catch (e: InterruptedException) {
+            break
+          }
+          backoffMs = minOf(backoffMs * 2, 30_000L)
+        } else {
+          backoffMs = 2_000L
         }
-        backoffMs = minOf(backoffMs * 2, 30_000L)
       }
     }.apply {
       isDaemon = true

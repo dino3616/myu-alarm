@@ -16,9 +16,15 @@ import android.os.IBinder
  * while the app window is closed (task-kill included, force-stop
  * excluded — Android forbids restarting after force-stop).
  *
- * Battery design: one HTTPS long-poll (25s hold) per minute at most,
- * no wake lock held between polls. The radio wakes briefly each cycle;
- * that is the cost of autonomy and it can be turned off in settings.
+ * Battery design: continuous HTTPS long-polling. Each request is held
+ * by the server for up to 25s and the next one starts immediately, so
+ * a set command lands within about a second instead of up to a minute.
+ * The cost versus the old 1/min cycle is a mostly-idle held connection
+ * (about 2.4 requests/min, no wake lock): on Wi-Fi the radio mostly
+ * sleeps between DTIM beacons; on mobile data the modem stays in a
+ * connected/low-power state longer. Errors back off exponentially
+ * (2s -> 60s cap) so a dead network does not spin the radio.
+ * See docs/design.md section 10 for the full trade-off.
  */
 class ResidentService : Service() {
   @Volatile
@@ -37,22 +43,28 @@ class ResidentService : Service() {
     if (!running) {
       running = true
       thread = Thread {
+        var backoffMs = 2_000L
         while (running) {
-          if (Prefs.residentEnabled(this) && RemoteClient.isConfigured(this)) {
-            // Drain queued commands (multiple sets in a row) without
-            // waiting a full cycle between them.
-            var applied = RemoteClient.pollSetOnce(this)
-            var guard = 0
-            while (applied && running && guard < 20) {
-              applied = RemoteClient.pollSetOnce(this)
-              guard++
-            }
+          if (!Prefs.residentEnabled(this) || !RemoteClient.isConfigured(this)) {
+            // Nothing to poll for; check again shortly (settings or
+            // server config may appear) without spinning.
+            if (!sleepInterruptibly(30_000)) break
+            continue
           }
-          // Long-poll already held up to 25s; sleep the rest of the minute.
-          try {
-            Thread.sleep(35_000)
-          } catch (e: InterruptedException) {
-            break
+          when (RemoteClient.pollSetOnce(this)) {
+            // Command applied (or dropped): re-poll immediately to
+            // drain a queue of commands sent back to back.
+            // No command: the server held the request for the full
+            // 25s wait, so re-polling immediately is the long-poll
+            // itself, not a busy loop. The only gap is one RTT.
+            RemoteClient.PollOutcome.APPLIED,
+            RemoteClient.PollOutcome.NO_COMMAND -> backoffMs = 2_000L
+            // Offline / server error returns fast; back off so a dead
+            // network does not keep the radio hot.
+            RemoteClient.PollOutcome.ERROR -> {
+              if (!sleepInterruptibly(backoffMs)) break
+              backoffMs = minOf(backoffMs * 2, 60_000L)
+            }
           }
         }
       }.apply {
@@ -62,6 +74,14 @@ class ResidentService : Service() {
       }
     }
     return START_STICKY
+  }
+
+  /** Returns false when interrupted (service stopping). */
+  private fun sleepInterruptibly(ms: Long): Boolean = try {
+    Thread.sleep(ms)
+    true
+  } catch (e: InterruptedException) {
+    false
   }
 
   override fun onDestroy() {

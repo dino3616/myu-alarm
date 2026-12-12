@@ -16,6 +16,9 @@ import java.util.Calendar
  * ringing, and a set command is simply retried on the next poll.
  */
 object RemoteClient {
+  /** Outcome of one set-command long-poll, for the resident loop. */
+  enum class PollOutcome { APPLIED, NO_COMMAND, ERROR }
+
   private fun base(c: Context): String = Prefs.serverUrl(c).trimEnd('/')
   private fun token(c: Context): String = Prefs.deviceToken(c)
 
@@ -95,12 +98,13 @@ object RemoteClient {
    *  - "delete": remove waiting alarms at hour:minute.
    *  - "disable": disable waiting alarms at hour:minute.
    * Applies only when the HMAC signature verifies, the timestamp is
-   * fresh, and the nonce is new. Returns true when applied, so the
-   * resident service can immediately poll again and drain a queue
-   * of commands (e.g. みゅ setting 2:00 and 2:30 back to back).
+   * fresh, and the nonce is new. The resident service long-polls
+   * continuously: APPLIED and NO_COMMAND (the server held the request
+   * for the full wait) both re-poll immediately, so a command is
+   * applied within about a second of みゅ sending it. ERROR backs off.
    */
-  fun pollSetOnce(c: Context): Boolean {
-    if (!isConfigured(c)) return false
+  fun pollSetOnce(c: Context): PollOutcome {
+    if (!isConfigured(c)) return PollOutcome.ERROR
     return try {
       val since = Prefs.lastSetNonce(c)
       val (code, text) = request(c, "GET", "/commands/set?wait=25&since=$since", null)
@@ -152,26 +156,26 @@ object RemoteClient {
               }
             }
           }
-          if (!applied) {
-            notePoll(c, "invalid command ignored")
-            return false
-          }
+          // Even an invalid/stale command is acked and dropped: with
+          // continuous long-polling it would otherwise be returned
+          // again immediately and block the queue (busy loop).
           Prefs.put(c, Prefs.KEY_LAST_SET_NONCE, nonce)
           runCatching { request(c, "POST", "/commands/set/ack", "{\"nonce\":\"$nonce\"}") }
-          true
+          if (!applied) notePoll(c, "invalid command dropped")
+          PollOutcome.APPLIED
         }
         204 -> {
           notePoll(c, "polling (no command)")
-          false
+          PollOutcome.NO_COMMAND
         }
         else -> {
           notePoll(c, "server error $code")
-          false
+          PollOutcome.ERROR
         }
       }
     } catch (e: Exception) {
       notePoll(c, "offline: ${e.javaClass.simpleName}")
-      false
+      PollOutcome.ERROR
     }
   }
 

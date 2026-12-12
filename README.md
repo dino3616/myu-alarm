@@ -39,7 +39,7 @@ NativeWindのclassName変換、Reanimated/Workletsのワークレット変換が
 Metro固定であり、ViteはWebターゲット用なので置き換えはできない。
 逆にサーバー（Workers/ローカル）とWebプレビューはBabel不要で、
 bun/Viteでビルド・実行している。設定ファイル自体はTypeScript化済み
-（babel.config.ts / metro.config.ts / tailwind.config.ts）。
+（babel.config.cts / metro.config.ts / tailwind.config.ts）。
 config pluginもTS（plugins/with-myu-alarm.ts）で、Expoがrequire()で
 読むため生成物JS（plugins/dist/、gitignore）をeas-build-post-installで作る。
 リポジトリ内に手書きのJS（.js/.mjs/.cjs）は置かない。

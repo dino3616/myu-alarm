@@ -1,7 +1,12 @@
 // Config plugin: injects the alarm permissions and native components
 // (full-screen RingActivity, foreground AlarmService, receivers)
 // into the generated AndroidManifest during `expo prebuild`.
-const { withAndroidManifest, withAppBuildGradle } = require("@expo/config-plugins");
+import { withAndroidManifest, withAppBuildGradle } from "@expo/config-plugins";
+import type { ConfigPlugin } from "@expo/config-plugins";
+
+// Source is TypeScript; Expo loads config plugins via require(), so this
+// is compiled to plugins/dist/with-myu-alarm.js (gitignored) by
+// `bun run build:plugin`, wired into eas-build-pre-install.
 
 const PERMISSIONS = [
   "android.permission.POST_NOTIFICATIONS",
@@ -18,26 +23,34 @@ const PERMISSIONS = [
   "android.permission.INTERNET",
 ];
 
-function ensurePermission(manifest, name) {
+type XmlNode = Record<string, any>;
+
+function ensurePermission(manifest: XmlNode, name: string): void {
   manifest["uses-permission"] = manifest["uses-permission"] ?? [];
-  const exists = manifest["uses-permission"].some((p) => p.$?.["android:name"] === name);
+  const exists = manifest["uses-permission"].some((p: XmlNode) => p.$?.["android:name"] === name);
   if (!exists) {
     manifest["uses-permission"].push({ $: { "android:name": name } });
   }
 }
 
-function ensureComponent(application, tag, name, attrs, intentFilter) {
+function ensureComponent(
+  application: XmlNode,
+  tag: string,
+  name: string,
+  attrs: Record<string, string>,
+  intentFilter?: XmlNode,
+): void {
   application[tag] = application[tag] ?? [];
-  const exists = application[tag].some((c) => c.$?.["android:name"] === name);
+  const exists = application[tag].some((c: XmlNode) => c.$?.["android:name"] === name);
   if (exists) return;
-  const component = { $: { "android:name": name, ...attrs } };
+  const component: XmlNode = { $: { "android:name": name, ...attrs } };
   if (intentFilter) {
     component["intent-filter"] = [intentFilter];
   }
   application[tag].push(component);
 }
 
-function withMyuAlarm(config) {
+const withMyuAlarm: ConfigPlugin = (config) => {
   // The native module requires API 26+ (VibrationEffect amplitudes,
   // setPreferredDevice, notification channels), so raise the app minSdk.
   config = withAppBuildGradle(config, (cfg) => {
@@ -76,7 +89,7 @@ function withMyuAlarm(config) {
     const guardService = {
       $: {
         "android:name": "jp.dino3616.myualarm.GuardService",
-        "android:exported": "false",
+        "android:exported": "false" as const,
         "android:foregroundServiceType": "specialUse",
       },
       property: [
@@ -90,7 +103,7 @@ function withMyuAlarm(config) {
     };
     application.service = application.service ?? [];
     if (
-      !application.service.some((c) => c.$?.["android:name"] === guardService.$["android:name"])
+      !application.service.some((c: XmlNode) => c.$?.["android:name"] === guardService.$["android:name"])
     ) {
       application.service.push(guardService);
     }
@@ -100,7 +113,7 @@ function withMyuAlarm(config) {
     const residentService = {
       $: {
         "android:name": "jp.dino3616.myualarm.ResidentService",
-        "android:exported": "false",
+        "android:exported": "false" as const,
         "android:foregroundServiceType": "specialUse",
       },
       property: [
@@ -113,7 +126,7 @@ function withMyuAlarm(config) {
       ],
     };
     if (
-      !application.service.some((c) => c.$?.["android:name"] === residentService.$["android:name"])
+      !application.service.some((c: XmlNode) => c.$?.["android:name"] === residentService.$["android:name"])
     ) {
       application.service.push(residentService);
     }
@@ -134,6 +147,6 @@ function withMyuAlarm(config) {
 
     return cfg;
   });
-}
+};
 
-module.exports = withMyuAlarm;
+export default withMyuAlarm;

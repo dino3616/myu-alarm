@@ -16,8 +16,8 @@ dist-web/
 web-build/
 
 # Generated native projects (expo prebuild / CNG)
-/android/
-/ios/
+/apps/mobile/android/
+/apps/mobile/ios/
 
 # Build outputs
 build/
@@ -33,12 +33,14 @@ google-services.json
 *firebase-adminsdk*.json
 
 # Remote-command server local state
-server/.env
-server/state.json
-server/*.log
-server/*.pid
-server/public-url.txt
+apps/server/.env
+apps/server/state.json
+apps/server/*.log
+apps/server/*.pid
+apps/server/public-url.txt
 
-server/connect-link.txt
+apps/server/connect-link.txt
 
 connect-widget.html
+apps/server/connect-link.txt
+apps/mobile/plugins/dist/

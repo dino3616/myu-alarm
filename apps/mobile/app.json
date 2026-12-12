@@ -23,7 +23,7 @@
     "name": "みゅアラーム",
     "newArchEnabled": true,
     "orientation": "portrait",
-    "plugins": ["./plugins/withMyuAlarm.js", "expo-notifications"],
+    "plugins": ["./plugins/dist/with-myu-alarm.js", "expo-notifications"],
     "scheme": "myualarm",
     "slug": "myu-alarm",
     "userInterfaceStyle": "dark",

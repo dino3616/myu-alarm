@@ -3,7 +3,10 @@ import { useCallback, useEffect, useState } from "react";
 import { Alert, Linking, ScrollView, Switch, Text, TextInput, View } from "react-native";
 
 import "./global.css";
-import { Button, Card, Chip, ChipRow, Note, SectionTitle } from "./components/ui";
+import { Button } from "./components/ui/button";
+import { Card } from "./components/ui/card";
+import { Chip, ChipRow } from "./components/ui/chip";
+import { Note, SectionTitle } from "./components/ui/text";
 import MyuAlarm, { isNativeAvailable } from "./modules/myu-alarm";
 import type { AlarmRecord, AlarmState, PermissionState } from "./modules/myu-alarm";
 import {
@@ -253,7 +256,7 @@ export default function App() {
             </Text>
             <Note>合格したらみゅが遠隔で止める。届かないときだけ下で手入力。</Note>
             <TextInput
-              className="mt-2 rounded-xl bg-[#222222] py-3 text-center text-2xl tracking-[6px] text-white"
+              className="mt-2 rounded-xl bg-raised py-3 text-center text-2xl tracking-[6px] text-white"
               keyboardType="number-pad"
               maxLength={6}
               placeholder="停止コード（6桁）"
@@ -319,7 +322,7 @@ export default function App() {
         <Card key={a.id}>
           <View className="flex-row items-center justify-between">
             <Text
-              className={`text-[36px] font-bold ${a.enabled ? "text-white" : "text-[#666666]"}`}
+              className={`text-[36px] font-bold ${a.enabled ? "text-white" : "text-faint"}`}
             >
               {alarmTimeLabel(a)}
             </Text>
@@ -357,7 +360,7 @@ export default function App() {
       <Note>新しいアラームを追加（既存のアラームはそのまま残る）</Note>
       <View className="flex-row items-center gap-2">
         <TextInput
-          className="w-[84px] rounded-xl bg-[#222222] py-2 text-center text-4xl text-white"
+          className="w-[84px] rounded-xl bg-raised py-2 text-center text-4xl text-white"
           keyboardType="number-pad"
           maxLength={2}
           value={hour}
@@ -365,7 +368,7 @@ export default function App() {
         />
         <Text className="text-[32px] text-white">:</Text>
         <TextInput
-          className="w-[84px] rounded-xl bg-[#222222] py-2 text-center text-4xl text-white"
+          className="w-[84px] rounded-xl bg-raised py-2 text-center text-4xl text-white"
           keyboardType="number-pad"
           maxLength={2}
           value={minute}
@@ -389,7 +392,7 @@ export default function App() {
         起床証明の後、スマホが実際に操作されているか監視する。操作が観測できないまま無活動が続くと二度寝の疑いで再鳴動し、再証明が必要。監視ウィンドウを活動ありで乗り切ったら起床完了。
       </Note>
       <View className="flex-row items-center justify-between">
-        <Text className="flex-1 pr-3 text-[15px] text-[#eeeeee]">二度寝ガード有効</Text>
+        <Text className="flex-1 pr-3 text-[15px] text-foreground">二度寝ガード有効</Text>
         <Switch value={settings.guardEnabled} onValueChange={(v) => update({ guardEnabled: v })} />
       </View>
       <Note>監視ウィンドウ</Note>
@@ -464,7 +467,7 @@ export default function App() {
         ))}
       </ChipRow>
       <View className="mt-4 flex-row items-center justify-between">
-        <Text className="flex-1 pr-3 text-[15px] text-[#eeeeee]">
+        <Text className="flex-1 pr-3 text-[15px] text-foreground">
           イヤホン接続時はイヤホン内のみで鳴らす
         </Text>
         <Switch value={settings.earphoneOnly} onValueChange={(v) => update({ earphoneOnly: v })} />
@@ -496,7 +499,7 @@ export default function App() {
           : "未接続。みゅから接続用リンクをもらうか、下にURLとトークンを入れて。"}
       </Note>
       <TextInput
-        className="mt-2 rounded-xl bg-[#222222] p-3 text-[13px] text-white"
+        className="mt-2 rounded-xl bg-raised p-3 text-[13px] text-white"
         autoCapitalize="none"
         autoCorrect={false}
         placeholder="サーバーURL (https://…)"
@@ -505,7 +508,7 @@ export default function App() {
         onChangeText={setServerUrlInput}
       />
       <TextInput
-        className="mt-2 rounded-xl bg-[#222222] p-3 text-[13px] text-white"
+        className="mt-2 rounded-xl bg-raised p-3 text-[13px] text-white"
         autoCapitalize="none"
         autoCorrect={false}
         placeholder="デバイストークン"
@@ -527,7 +530,7 @@ export default function App() {
         }}
       />
       <View className="mt-4 flex-row items-center justify-between">
-        <Text className="flex-1 pr-3 text-[15px] text-[#eeeeee]">
+        <Text className="flex-1 pr-3 text-[15px] text-foreground">
           常駐ポーリング（閉じていてもみゅがセットできる）
         </Text>
         <Switch

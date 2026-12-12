@@ -10,8 +10,9 @@
   },
   "exclude": [
     "node_modules",
-    "native-mvp",
-    "modules/myu-alarm/android"
+    "modules/myu-alarm/android",
+    "plugins/dist",
+    "dist-web"
   ],
   "extends": "expo/tsconfig.base",
   "include": [

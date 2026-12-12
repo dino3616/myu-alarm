@@ -25,6 +25,7 @@
     "clsx": "^2.1.1",
     "expo": "~54.0.0",
     "expo-dev-client": "~6.0.0",
+    "expo-modules-core": "~3.0.0",
     "expo-notifications": "~0.32.16",
     "nativewind": "^4.2.7",
     "react": "19.1.0",
@@ -37,6 +38,7 @@
     "tailwind-variants": "^4.1.0"
   },
   "devDependencies": {
+    "@expo/config-plugins": "~54.0.0",
     "@types/react": "~19.1.0",
     "@types/react-dom": "~19.1.0",
     "@vitejs/plugin-react": "latest",

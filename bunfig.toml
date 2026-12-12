@@ -1,0 +1,4 @@
+# Expo/Metro/Babel resolve presets and plugins relative to the app root;
+# bun's isolated linker breaks transitive resolution in a monorepo.
+[install]
+linker = "hoisted"

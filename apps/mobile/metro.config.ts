@@ -1,12 +1,18 @@
 // Metro is the bundler for Expo native (Android/iOS) targets.
 // Vite (vite-plus) serves the web preview and tooling only; it does
 // not replace Metro for native bundles. See docs/adr-0001.
+import { createRequire } from "node:module";
 import path from "node:path";
 
-import { getDefaultConfig } from "expo/metro-config";
-import { withNativeWind } from "nativewind/metro";
+// Metro loads this TS config as ESM; expo/nativewind ship CJS entry
+// points without ESM subpath exports, so require() them explicitly.
+const require = createRequire(import.meta.url);
+const { getDefaultConfig } = require("expo/metro-config") as typeof import("expo/metro-config");
+const { withNativeWind } = require("nativewind/metro") as {
+  withNativeWind: (config: never, options: never) => unknown;
+};
 
-const projectRoot = __dirname;
+const projectRoot = path.dirname(new URL(import.meta.url).pathname);
 const workspaceRoot = path.resolve(projectRoot, "../..");
 
 const config = getDefaultConfig(projectRoot);

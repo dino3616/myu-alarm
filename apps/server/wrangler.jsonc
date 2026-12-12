@@ -3,7 +3,7 @@
   // DEVICE_TOKEN are Worker secrets, set via dashboard/API).
   "name": "myu-alarm",
   "main": "src/worker.ts",
-  "compatibility_date": "2026-12-13",
+  "compatibility_date": "2026-12-12",
   "observability": { "enabled": true },
   "durable_objects": {
     "bindings": [{ "name": "MAILBOX", "class_name": "Mailbox" }]

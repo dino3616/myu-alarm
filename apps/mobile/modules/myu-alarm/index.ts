@@ -1,4 +1,4 @@
-export { default, isNativeAvailable } from "./src/MyuAlarmModule";
+export { default, isNativeAvailable } from "./src/myu-alarm-module";
 export type {
   AddAlarmConfig,
   AlarmRecord,
@@ -6,4 +6,4 @@ export type {
   AlarmStateName,
   PermissionState,
   RemoteConfig,
-} from "./src/MyuAlarmModule";
+} from "./src/myu-alarm-module";

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { clampSettings, DEFAULT_SETTINGS, nextTriggerMillis } from "./alarmSettings";
+import { clampSettings, DEFAULT_SETTINGS, nextTriggerMillis } from "./alarm-settings";
 
 describe("clampSettings", () => {
   it("clamps amplitude and rejects unknown fade values", () => {

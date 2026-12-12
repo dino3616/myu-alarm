@@ -1,0 +1,9 @@
+{
+  "compilerOptions": {
+    "target": "ES2022", "module": "CommonJS", "moduleResolution": "node",
+    "declaration": true, "outDir": "dist", "rootDir": "src",
+    "strict": true, "exactOptionalPropertyTypes": true,
+    "noUncheckedIndexedAccess": true, "skipLibCheck": true
+  },
+  "include": ["src"]
+}

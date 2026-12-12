@@ -1,6 +1,6 @@
 import { requireNativeModule } from "expo-modules-core";
 
-import type { AlarmSettings } from "../../../src/alarmSettings";
+import type { AlarmSettings } from "../../../src/alarm-settings";
 
 export interface AlarmState {
   nextAlarmMillis: number;

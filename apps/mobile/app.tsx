@@ -14,10 +14,10 @@ import {
   GUARD_INACTIVITY_OPTIONS,
   GUARD_WINDOW_OPTIONS,
   nextTriggerMillis,
-} from "./src/alarmSettings";
-import type { AlarmSettings, VibPattern } from "./src/alarmSettings";
+} from "./src/alarm-settings";
+import type { AlarmSettings, VibPattern } from "./src/alarm-settings";
 import { ALARM_STATE_LABELS, alarmTimeLabel, sortAlarms } from "./src/alarms";
-import { parseRemoteSet, parseRemoteStop } from "./src/deepLink";
+import { parseRemoteSet, parseRemoteStop } from "./src/deep-link";
 
 const PATTERN_LABELS = ["一定", "短いパルス", "強弱の波"] as const;
 

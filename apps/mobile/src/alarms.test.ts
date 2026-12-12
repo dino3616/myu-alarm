@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import { alarmTimeLabel, nextAlarm, sortAlarms } from "./alarms";
-import type { AlarmRecord } from "../modules/myu-alarm/src/MyuAlarmModule";
+import type { AlarmRecord } from "../modules/myu-alarm/src/myu-alarm-module";
 
 function alarm(partial: Partial<AlarmRecord>): AlarmRecord {
   return {

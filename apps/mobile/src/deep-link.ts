@@ -1,5 +1,5 @@
-import { FADE_OPTIONS, GUARD_INACTIVITY_OPTIONS, GUARD_WINDOW_OPTIONS } from "./alarmSettings";
-import type { AlarmSettings, VibPattern } from "./alarmSettings";
+import { FADE_OPTIONS, GUARD_INACTIVITY_OPTIONS, GUARD_WINDOW_OPTIONS } from "./alarm-settings";
+import type { AlarmSettings, VibPattern } from "./alarm-settings";
 
 export interface RemoteSetCommand {
   hour: number;

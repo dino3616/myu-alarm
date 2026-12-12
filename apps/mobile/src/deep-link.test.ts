@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { parseRemoteSet, parseRemoteStop } from "./deepLink";
+import { parseRemoteSet, parseRemoteStop } from "./deep-link";
 
 describe("parseRemoteSet", () => {
   it("parses hour/minute and setting patches", () => {

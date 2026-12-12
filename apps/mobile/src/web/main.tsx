@@ -1,8 +1,8 @@
 import { StrictMode, useState } from "react";
 import { createRoot } from "react-dom/client";
 
-import { clampSettings, DEFAULT_SETTINGS, FADE_OPTIONS } from "../alarmSettings";
-import type { AlarmSettings } from "../alarmSettings";
+import { clampSettings, DEFAULT_SETTINGS, FADE_OPTIONS } from "../alarm-settings";
+import type { AlarmSettings } from "../alarm-settings";
 
 // Web preview of the settings model only. The alarm itself is native
 // (Expo development build); nothing rings from this page.

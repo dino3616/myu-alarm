@@ -1,4 +1,4 @@
-import type { AlarmRecord } from "../modules/myu-alarm/src/MyuAlarmModule";
+import type { AlarmRecord } from "../modules/myu-alarm/src/myu-alarm-module";
 
 /**
  * Pure helpers for the alarm list (OOUI: Alarm is a collection now).

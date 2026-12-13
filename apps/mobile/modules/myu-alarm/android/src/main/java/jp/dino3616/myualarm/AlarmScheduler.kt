@@ -164,7 +164,7 @@ object AlarmScheduler {
 
   fun deleteByTime(c: Context, hour: Int, minute: Int): Int {
     val ids = AlarmStore.all(c)
-      .filter { it.hour == hour && it.minute == minute && it.state == AlarmRecord.STATE_WAITING }
+      .filter { it.hour == hour && it.minute == minute && AlarmStates.isDeletableByTime(it.state) }
       .map { it.id }
     ids.forEach { deleteAlarm(c, it) }
     return ids.size

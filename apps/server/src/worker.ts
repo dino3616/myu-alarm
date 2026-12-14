@@ -462,7 +462,17 @@ export default {
         return json(401, { error: "unauthorized" });
       }
 
-      const stub = env.MAILBOX.get(env.MAILBOX.idFromName("main"));
+      // Instance name is versioned on purpose: a Durable Object
+      // instance keeps running the code it was created with, and the
+      // resident long-poll keeps this instance permanently busy, so
+      // a deploy alone never rolls the DO code (verified 2026-12-14:
+      // entry worker updated, Mailbox still answered old routes).
+      // Bumping the suffix creates a fresh instance on the new code.
+      // State left behind is bounded: the command queue (10-min TTL,
+      // normally drained within ~1s; the CLI ack wait surfaces a
+      // loss as pending), stop records (only while ringing), and
+      // ack reports. Bump again on the next Mailbox code change.
+      const stub = env.MAILBOX.get(env.MAILBOX.idFromName("main-v2"));
       return await stub.fetch(req);
     } catch (error) {
       // Generic response; details go to Workers Logs only, never to

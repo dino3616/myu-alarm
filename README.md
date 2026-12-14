@@ -180,8 +180,12 @@ gitignore対象）に保存。タップすれば自律セット／遠隔停止�
 ローカル版 `apps/server/src/local-server.ts`（localhost:8787）は開発・フォールバック用
 に残す。Workers版の再デプロイは `apps/server/src/worker.ts` を
 `PUT /accounts/:id/workers/scripts/myu-alarm`（multipart、metadataに
-DOバインディング＋secret＋`new_sqlite_classes` マイグレーション）で
-アップロードする。
+DOバインディング＋ratelimit、`keep_bindings: ["secret_text"]` で
+secret保持）でアップロードする。注意: Durable Object インスタンスは
+生成時のコードで動き続け、常駐ポーリングが常時保持するため自然には
+再起動しない。Mailbox のコードを変えたら `idFromName` のサフィックス
+（現在 `main-v2`）を上げて新インスタンスに切り替えること
+（`docs/adr-0003-guard-remote-exit.md`）。
 
 ### 実機検証手順
 

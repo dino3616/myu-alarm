@@ -17,14 +17,18 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { createHash, timingSafeEqual } from "node:crypto";
 import {
+  ACK_RESULT_TTL_MS,
   COMMAND_TTL_MS,
   MAX_COMMAND_QUEUE,
   MAX_LONG_POLL_SEC,
   MAX_REQUEST_BODY_BYTES,
+  NONCE_PATTERN,
   SESSION_ID_PATTERN,
+  sanitizeAckResult,
   sanitizeStopCommand,
   STOP_COMMAND_TTL_MS,
   sanitizeSetCommand,
+  type AckResult,
   type SetCommand,
   type StopCommand,
 } from "@myu-alarm/shared";
@@ -61,7 +65,12 @@ interface StoredStopCommand {
 type State = {
   commands?: StoredSetCommand[];
   "set-command"?: StoredSetCommand;
-} & Record<string, StoredStopCommand | StoredSetCommand[] | StoredSetCommand | undefined>;
+  /** Ack reports by command nonce (applied + remaining), for the CLI. */
+  acks?: Record<string, AckResult>;
+} & Record<
+  string,
+  StoredStopCommand | StoredSetCommand[] | StoredSetCommand | Record<string, AckResult> | undefined
+>;
 
 let commands: State = {};
 if (existsSync(STATE_FILE)) {
@@ -172,6 +181,30 @@ function stopCommand(sessionId: string): StoredStopCommand | undefined {
   return stored;
 }
 
+/** Store an ack report and wake any admin CLI waiting on it. */
+function storeAck(ack: AckResult): void {
+  const acks = commands.acks ?? {};
+  const cutoff = Date.now() - ACK_RESULT_TTL_MS;
+  for (const [nonce, old] of Object.entries(acks)) {
+    if ((old?.ackedAt || 0) < cutoff) delete acks[nonce];
+  }
+  acks[ack.nonce] = ack;
+  commands.acks = acks;
+  persist();
+  wake(`ack:${ack.nonce}`);
+}
+
+function freshAck(nonce: string): AckResult | undefined {
+  const ack = commands.acks?.[nonce];
+  if (!ack) return undefined;
+  if (Date.now() - (ack.ackedAt || 0) >= ACK_RESULT_TTL_MS) {
+    delete commands.acks?.[nonce];
+    persist();
+    return undefined;
+  }
+  return ack;
+}
+
 const server = createServer(async (req, res) => {
   try {
     const url = new URL(req.url || "/", "http://localhost");
@@ -229,7 +262,27 @@ const server = createServer(async (req, res) => {
         commands["commands"] = queue.slice(idx + 1);
         persist();
       }
+      const ack = sanitizeAckResult(body);
+      if (ack) storeAck({ ...ack, ackedAt: Date.now() });
       return json(res, 200, { ok: true });
+    }
+    // Admin read-back of the app's ack report (applied + remaining).
+    const ackMatch = url.pathname.match(/^\/commands\/ack\/([^/]+)$/);
+    if (ackMatch && req.method === "GET") {
+      if (!tokenOk(req, ADMIN_TOKEN)) return json(res, 401, { error: "unauthorized" });
+      const nonce = ackMatch[1] ?? "";
+      if (!NONCE_PATTERN.test(nonce)) return json(res, 400, { error: "bad nonce" });
+      const waitRaw = Number(url.searchParams.get("wait") || 25);
+      const waitSec = Number.isFinite(waitRaw)
+        ? Math.min(MAX_LONG_POLL_SEC, Math.max(0, waitRaw))
+        : 0;
+      const deadline = Date.now() + waitSec * 1000;
+      while (!freshAck(nonce) && Date.now() < deadline) {
+        await waitFor(`ack:${nonce}`, deadline - Date.now(), req);
+      }
+      const ack = freshAck(nonce);
+      if (!ack) return json(res, 404, { ok: false, status: "pending", nonce });
+      return json(res, 200, { ok: true, status: "acked", ...ack });
     }
 
     const m = url.pathname.match(/^\/sessions\/([^/]+)\/(stop|command|ack)$/);
@@ -276,11 +329,17 @@ const server = createServer(async (req, res) => {
 
     if (action === "ack" && req.method === "POST") {
       if (!tokenOk(req, DEVICE_TOKEN)) return json(res, 401, { error: "unauthorized" });
+      const body = (await readBody(req).catch((): null => null)) ?? {};
       // Delete on ack: a stop command must not stay replayable/stored.
-      if (stopCommand(sessionId)) {
+      // The ack report is kept under the command nonce for the CLI.
+      const stored = stopCommand(sessionId);
+      if (stored) {
         delete commands[sessionId];
         persist();
       }
+      const nonce = typeof body.nonce === "string" ? body.nonce : stored?.nonce;
+      const ack = nonce ? sanitizeAckResult({ ...body, nonce }) : null;
+      if (ack) storeAck({ ...ack, ackedAt: Date.now() });
       return json(res, 200, { ok: true });
     }
 

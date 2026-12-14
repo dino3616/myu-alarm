@@ -38,6 +38,15 @@ data class AlarmRecord(
   var ringStart: Long = 0L,
   var guardWatchUntil: Long = 0L,
   var guardLastActivity: Long = 0L,
+  /**
+   * True while this record is ringing (or queued) because the 二度寝
+   * guard re-rang it, as opposed to its scheduled time. This is what
+   * lets a signed confirm-awake command end a guard re-ring without
+   * ever being able to stop a normal ringing alarm, and what keeps
+   * the original guard window end across re-rings (proofStop must
+   * not extend it). See docs/adr-0003-guard-remote-exit.md.
+   */
+  var guardOrigin: Boolean = false,
   var chaseSlot: Int = 0,
   val createdAt: Long = System.currentTimeMillis(),
   var source: String = "manual",
@@ -57,6 +66,7 @@ data class AlarmRecord(
     put("ringStart", ringStart)
     put("guardWatchUntil", guardWatchUntil)
     put("guardLastActivity", guardLastActivity)
+    put("guardOrigin", guardOrigin)
     put("chaseSlot", chaseSlot)
     put("createdAt", createdAt)
     put("source", source)
@@ -84,6 +94,10 @@ data class AlarmRecord(
       ringStart = o.optLong("ringStart", 0L),
       guardWatchUntil = o.optLong("guardWatchUntil", 0L),
       guardLastActivity = o.optLong("guardLastActivity", 0L),
+      // Absent in records written before guardOrigin existed: a
+      // ringing record from then is treated as a normal alarm, so
+      // confirm-awake cannot stop it (fail-safe direction).
+      guardOrigin = o.optBoolean("guardOrigin", false),
       chaseSlot = o.optInt("chaseSlot", 0),
       createdAt = o.optLong("createdAt", 0L),
       source = o.optString("source", "manual"),

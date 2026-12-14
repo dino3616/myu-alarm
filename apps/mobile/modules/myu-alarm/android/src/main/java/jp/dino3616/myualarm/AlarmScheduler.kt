@@ -77,6 +77,8 @@ object AlarmScheduler {
       existing.guardWindowMin = guardWindowMin
       existing.guardInactivityMin = guardInactivityMin
       existing.triggerAt = RemoteClient.nextTrigger(hour, minute)
+      existing.guardOrigin = false
+      existing.guardWatchUntil = 0L
       existing.source = source
       AlarmStore.save(c, alarms)
       scheduleRecord(c, existing)
@@ -215,13 +217,16 @@ object AlarmScheduler {
           .forEach {
             it.state = AlarmRecord.STATE_DONE
             it.guardWatchUntil = 0L
+            it.guardOrigin = false
             cancelRecordIntents(c, it)
           }
         GuardService.stop(c)
         rec.state = AlarmRecord.STATE_RINGING
         rec.sessionId = CommandAuth.newSessionId()
         rec.ringStart = System.currentTimeMillis()
-        rec.guardWatchUntil = 0L
+        // A guard re-ring keeps the original window end (proofStop
+        // must not extend it); a scheduled ring starts clean.
+        if (!rec.guardOrigin) rec.guardWatchUntil = 0L
         AlarmStore.save(c, alarms)
         scheduleBackups(c, rec)
         AlarmReceiver.startRinging(c)
@@ -272,24 +277,33 @@ object AlarmScheduler {
     }
   }
 
-  fun proofStop(c: Context) {
+  /** Returns true when a ringing record was actually proof-stopped. */
+  fun proofStop(c: Context): Boolean {
     val alarms = AlarmStore.all(c)
-    val rec = alarms.firstOrNull { it.state == AlarmRecord.STATE_RINGING } ?: return
+    val rec = alarms.firstOrNull { it.state == AlarmRecord.STATE_RINGING } ?: return false
     cancelRecordIntents(c, rec)
     rec.sessionId = ""
     val queued = alarms.filter { it.state == AlarmRecord.STATE_QUEUED }
       .minByOrNull { it.triggerAt }
     if (queued != null) {
       rec.state = AlarmRecord.STATE_DONE
+      rec.guardWatchUntil = 0L
+      rec.guardOrigin = false
       AlarmStore.save(c, alarms)
       stopRingService(c)
       fireAlarm(c, queued.id)
-      return
+      return true
     }
-    if (rec.guardEnabled) {
-      val now = System.currentTimeMillis()
+    val now = System.currentTimeMillis()
+    // The window end is fixed at the first proof; a proof after a
+    // guard re-ring keeps the original end instead of extending
+    // monitoring by another full window (2026-12-14 regression).
+    val watchUntil = AlarmStates.guardWatchUntilAfterProof(
+      now, rec.guardWindowMin, rec.guardOrigin, rec.guardWatchUntil
+    )
+    if (rec.guardEnabled && watchUntil > now) {
       rec.state = AlarmRecord.STATE_GUARDING
-      rec.guardWatchUntil = now + rec.guardWindowMin * 60_000L
+      rec.guardWatchUntil = watchUntil
       rec.guardLastActivity = now
       AlarmStore.save(c, alarms)
       stopRingService(c)
@@ -297,9 +311,12 @@ object AlarmScheduler {
       scheduleGuardBackstop(c, rec)
     } else {
       rec.state = AlarmRecord.STATE_DONE
+      rec.guardWatchUntil = 0L
+      rec.guardOrigin = false
       AlarmStore.save(c, alarms)
       stopRingService(c)
     }
+    return true
   }
 
   fun scheduleGuardBackstop(c: Context, rec: AlarmRecord) {
@@ -337,23 +354,46 @@ object AlarmScheduler {
     val rec = alarms.firstOrNull { it.id == id } ?: return
     if (rec.state != AlarmRecord.STATE_GUARDING) return
     rec.state = AlarmRecord.STATE_WAITING
-    rec.guardWatchUntil = 0L
+    // Mark the re-ring as guard-originated and keep the original
+    // window end: confirm-awake may end this ring, and the next
+    // proof must not extend the window. See AlarmStates.
+    rec.guardOrigin = true
     AlarmStore.save(c, alarms)
     GuardService.stop(c)
     fireAlarm(c, id)
   }
 
-  fun confirmAwake(c: Context) {
+  /**
+   * 起床確定: end the 二度寝 guard. Targets GUARDING records and a
+   * guard-originated RINGING record; a normal ringing/waiting alarm
+   * is never touched. Used by the in-app button, window survival,
+   * emergency stop, and the signed remote confirm-awake command.
+   * Returns how many records were ended (0 = no guard state), so
+   * the ack report can state it instead of implying success.
+   */
+  fun confirmAwake(c: Context): Int {
     val alarms = AlarmStore.all(c)
-    var changed = false
-    alarms.filter { it.state == AlarmRecord.STATE_GUARDING }.forEach {
-      it.state = AlarmRecord.STATE_DONE
-      it.guardWatchUntil = 0L
-      cancelRecordIntents(c, it)
-      changed = true
-    }
-    if (changed) AlarmStore.save(c, alarms)
+    var applied = 0
+    var stoppedRinging = false
+    alarms.filter { AlarmStates.isConfirmAwakeTarget(it.state, it.guardOrigin) }
+      .forEach {
+        if (it.state == AlarmRecord.STATE_RINGING) stoppedRinging = true
+        it.state = AlarmRecord.STATE_DONE
+        it.sessionId = ""
+        it.guardWatchUntil = 0L
+        it.guardOrigin = false
+        cancelRecordIntents(c, it)
+        applied++
+      }
+    if (applied > 0) AlarmStore.save(c, alarms)
     GuardService.stop(c)
+    if (stoppedRinging) {
+      stopRingService(c)
+      // A queued alarm is a separate wake-up; its proof is not
+      // waived by confirming this guard away.
+      fireNextQueued(c)
+    }
+    return applied
   }
 
   fun stopAll(c: Context) {
@@ -363,6 +403,8 @@ object AlarmScheduler {
         AlarmRecord.STATE_RINGING, AlarmRecord.STATE_QUEUED -> {
           it.state = AlarmRecord.STATE_DONE
           it.sessionId = ""
+          it.guardWatchUntil = 0L
+          it.guardOrigin = false
           cancelRecordIntents(c, it)
         }
       }
@@ -399,12 +441,14 @@ object AlarmScheduler {
               now - rec.guardLastActivity >= rec.guardInactivityMin * 60_000L -> {
               if (toFire == null) {
                 rec.state = AlarmRecord.STATE_WAITING
+                rec.guardOrigin = true
                 toFire = rec
               }
             }
             now >= rec.guardWatchUntil -> {
               rec.state = AlarmRecord.STATE_DONE
               rec.guardWatchUntil = 0L
+              rec.guardOrigin = false
             }
             else -> {
               GuardService.start(c)

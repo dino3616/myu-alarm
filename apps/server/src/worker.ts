@@ -6,8 +6,16 @@
 //   POST /sessions/:id/ack         (device)
 //   POST /commands/set             (admin)  register signed set command
 //   GET  /commands/set?since=...   (device) long-poll for set command
-//   POST /commands/set/ack         (device)
+//   POST /commands/set/ack         (device) ack + applied/remaining report
+//   GET  /commands/ack/:nonce      (admin)  long-poll for the ack report
 //   GET  /healthz                  (public)
+//
+// The ack report exists because "queued" is not "applied": a
+// delete-by-time during a guard re-ring applies to 0 records, and
+// without the applied count that looked like success (2026-12-14,
+// guard kept ringing after みゅ said "deleted"). The app now reports
+// applied + remaining records; the admin CLI waits for that report
+// before claiming anything. See docs/adr-0003-guard-remote-exit.md.
 //
 // Why Durable Objects over KV: commands need strong consistency and
 // immediate wakeup of long-polling waiters. KV is eventually consistent
@@ -22,14 +30,18 @@
 // so a leaked URL alone cannot set or stop an alarm. See
 // docs/security-audit-2026-12-13.md for the threat model.
 import {
+  ACK_RESULT_TTL_MS,
   COMMAND_TTL_MS,
   MAX_COMMAND_QUEUE,
   MAX_LONG_POLL_SEC,
   MAX_REQUEST_BODY_BYTES,
+  NONCE_PATTERN,
   SESSION_ID_PATTERN,
+  sanitizeAckResult,
   sanitizeStopCommand,
   STOP_COMMAND_TTL_MS,
   sanitizeSetCommand,
+  type AckResult,
   type SetCommand,
   type StopCommand,
 } from "@myu-alarm/shared";
@@ -257,8 +269,27 @@ export class Mailbox {
         const queue = await loadQueue(store);
         const idx = queue.findIndex((cmd) => cmd.nonce === body.nonce);
         if (idx >= 0) await saveQueue(store, queue.slice(idx + 1));
+        const ack = sanitizeAckResult(body);
+        if (ack) await this.storeAck(store, { ...ack, ackedAt: Date.now() });
         return json(200, { ok: true });
       });
+    }
+
+    // Admin read-back of the app's ack report (applied + remaining).
+    // Long-polls like the device routes so the CLI can wait for the
+    // report instead of guessing from "queued".
+    const ackMatch = url.pathname.match(/^\/commands\/ack\/([^/]+)$/);
+    if (ackMatch && req.method === "GET") {
+      const nonce = ackMatch[1] ?? "";
+      if (!NONCE_PATTERN.test(nonce)) return json(400, { error: "bad nonce" });
+      const deadline = Date.now() + parseWaitSec(url) * 1000;
+      let ack = await this.freshAck(store, nonce);
+      while (!ack && Date.now() < deadline) {
+        await this.waitFor(`ack:${nonce}`, deadline - Date.now());
+        ack = await this.freshAck(store, nonce);
+      }
+      if (!ack) return json(404, { ok: false, status: "pending", nonce });
+      return json(200, { ok: true, status: "acked", ...ack });
     }
 
     const m = url.pathname.match(/^\/sessions\/([^/]+)\/(stop|command|ack)$/);
@@ -299,10 +330,18 @@ export class Mailbox {
     }
 
     if (action === "ack" && req.method === "POST") {
+      const body = await readJsonBody(req);
+      if (body === null) return json(413, { error: "body too large" });
       // Delete on ack: a stop command must not stay replayable (or even
-      // stored) after the app has applied it.
+      // stored) after the app has applied it. The ack report itself
+      // (applied + remaining) is kept under the command nonce so the
+      // admin CLI can confirm the stop actually landed.
       return this.mutate(async () => {
+        const stored = await store.get<StoredStopCommand>(key);
         await store.delete(key);
+        const nonce = typeof body.nonce === "string" ? body.nonce : stored?.nonce;
+        const ack = nonce ? sanitizeAckResult({ ...body, nonce }) : null;
+        if (ack) await this.storeAck(store, { ...ack, ackedAt: Date.now() });
         return json(200, { ok: true });
       });
     }
@@ -322,6 +361,36 @@ export class Mailbox {
       return undefined;
     }
     return cmd;
+  }
+
+  /** Store an ack report and wake any admin CLI waiting on it. */
+  private async storeAck(store: DurableObjectStorage, ack: AckResult): Promise<void> {
+    await this.pruneAcks(store);
+    await store.put(`ack:${ack.nonce}`, ack);
+    this.wake(`ack:${ack.nonce}`);
+  }
+
+  /** Ack report if present and within TTL; expired ones are deleted. */
+  private async freshAck(
+    store: DurableObjectStorage,
+    nonce: string,
+  ): Promise<AckResult | undefined> {
+    const ack = await store.get<AckResult>(`ack:${nonce}`);
+    if (!ack) return undefined;
+    if (Date.now() - (ack.ackedAt || 0) >= ACK_RESULT_TTL_MS) {
+      await store.delete(`ack:${nonce}`);
+      return undefined;
+    }
+    return ack;
+  }
+
+  /** Bound ack storage: drop reports older than the TTL. */
+  private async pruneAcks(store: DurableObjectStorage): Promise<void> {
+    const acks = await store.list<AckResult>({ prefix: "ack:" });
+    const cutoff = Date.now() - ACK_RESULT_TTL_MS;
+    for (const [key, ack] of acks) {
+      if ((ack?.ackedAt || 0) < cutoff) await store.delete(key);
+    }
   }
 
   /** Bound session storage: drop stop records older than the TTL. */
@@ -385,6 +454,7 @@ export default {
 
       const isAdminRoute =
         (url.pathname === "/commands/set" && req.method === "POST") ||
+        (url.pathname.startsWith("/commands/ack/") && req.method === "GET") ||
         (req.method === "POST" && /^\/sessions\/[^/]+\/stop$/.test(url.pathname));
       const expected = isAdminRoute ? env.ADMIN_TOKEN : env.DEVICE_TOKEN;
       if (!(await tokenOk(req, expected))) {

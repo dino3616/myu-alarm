@@ -1,5 +1,6 @@
 // Shared helpers for the みゅ-side admin CLIs (send-set / send-stop /
-// send-delete / generate-signing-key). Run with bun from apps/server:
+// send-delete / send-confirm-awake / generate-signing-key). Run with
+// bun from apps/server:
 //   bun tools/send-set.ts <hour> <minute>
 //
 // Secrets live directly under apps/server (.env, .signing-key.pem) and
@@ -37,12 +38,7 @@ export function newNonce(): string {
   return randomBytes(8).toString("hex");
 }
 
-/**
- * POST a JSON body to the myu-alarm server with the admin token and
- * print the response body. Exits non-zero on an HTTP error (the old
- * Python tools raised via urllib in that case).
- */
-export async function postAdmin(path: string, body: unknown): Promise<void> {
+function adminBase(): { base: string; adminToken: string } {
   const env = readEnv();
   const adminToken = env["ADMIN_TOKEN"];
   if (!adminToken) throw new Error("ADMIN_TOKEN is not set in apps/server/.env");
@@ -51,22 +47,88 @@ export async function postAdmin(path: string, body: unknown): Promise<void> {
   if (!base.startsWith("https://") && !/^http:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/.test(base)) {
     throw new Error("PUBLIC_URL must be https:// (http is only allowed for localhost)");
   }
+  return { base, adminToken };
+}
+
+async function adminRequest(
+  method: string,
+  path: string,
+  body: unknown,
+  timeoutMs: number,
+): Promise<{ status: number; text: string }> {
+  const { base, adminToken } = adminBase();
   const res = await fetch(`${base}${path}`, {
-    method: "POST",
+    method,
     headers: {
       "Content-Type": "application/json",
       "User-Agent": "myu-alarm-tools/1.0",
       Authorization: `Bearer ${adminToken}`,
     },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(15_000),
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    signal: AbortSignal.timeout(timeoutMs),
   });
-  const text = await res.text();
-  if (!res.ok) {
-    console.error(`HTTP ${res.status}: ${text}`);
+  return { status: res.status, text: await res.text() };
+}
+
+/**
+ * POST a JSON body to the myu-alarm server with the admin token and
+ * print the response body. Exits non-zero on an HTTP error (the old
+ * Python tools raised via urllib in that case).
+ */
+export async function postAdmin(path: string, body: unknown): Promise<void> {
+  const { status, text } = await adminRequest("POST", path, body, 15_000);
+  if (status < 200 || status >= 300) {
+    console.error(`HTTP ${status}: ${text}`);
     process.exit(1);
   }
   console.log(text);
+}
+
+/**
+ * POST a command, then wait for the app's ack report (applied count +
+ * remaining records) and print it. "Queued" alone must never be
+ * reported as applied: a delete during a guard re-ring applies to 0
+ * records (2026-12-14). Returns true when the ack arrived within
+ * waitSec (applied may still be 0 — read the printed report), false
+ * on timeout (command may still land within its 10-minute TTL).
+ * waitSec <= 0 skips waiting and returns true after queueing.
+ */
+export async function postAdminAndWaitAck(
+  path: string,
+  body: unknown,
+  nonce: string,
+  waitSec: number,
+): Promise<boolean> {
+  await postAdmin(path, body);
+  if (waitSec <= 0) return true;
+  const deadline = Date.now() + waitSec * 1000;
+  for (;;) {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) break;
+    const wait = Math.min(25, Math.ceil(remainingMs / 1000));
+    try {
+      const { status, text } = await adminRequest(
+        "GET",
+        `/commands/ack/${nonce}?wait=${wait}`,
+        undefined,
+        wait * 1000 + 10_000,
+      );
+      if (status === 200) {
+        console.log(text);
+        return true;
+      }
+      if (status !== 404) {
+        console.error(`ack check HTTP ${status}: ${text}`);
+        return false;
+      }
+      // 404 = pending; the server held the long-poll, so loop.
+    } catch (e) {
+      console.error(`ack check failed: ${e instanceof Error ? e.message : "unknown"}`);
+      return false;
+    }
+  }
+  console.log(JSON.stringify({ ok: false, status: "pending", nonce, waitedSec: waitSec }));
+  return false;
 }
 
 export interface ParsedArgs {
@@ -121,6 +183,22 @@ export function parseArgs(
     }
   }
   return { positionals, options: parsed };
+}
+
+/**
+ * Ack wait seconds from --wait <sec> / --no-wait (default 30).
+ * Tools exit non-zero when the ack does not arrive in time, so a
+ * caller can never mistake "queued" for "applied".
+ */
+export function ackWaitSec(options: Map<string, string | true>, usage: string): number {
+  if (options.has("no-wait")) return 0;
+  const sec = intArg(options.get("wait") ?? "30", "--wait", usage);
+  if (sec < 0 || sec > 600) {
+    console.error("argument --wait: must be 0..600");
+    console.error(usage);
+    process.exit(2);
+  }
+  return sec;
 }
 
 /** Parse an integer CLI argument or exit 2 like argparse type=int. */

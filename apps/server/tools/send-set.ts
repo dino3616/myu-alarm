@@ -6,19 +6,29 @@
 // sets (2:00 then 2:30) are both delivered.
 //
 // Usage: bun tools/send-set.ts <hour> <minute> [--fade 30] [--guard 1]
-//        [--window 60] [--inactive 15]
-// The resident service in the app polls once a minute and applies it after
-// verifying the ECDSA signature. Secret values are never printed.
+//        [--window 60] [--inactive 15] [--wait 30] [--no-wait]
+// The resident service in the app long-polls continuously and applies
+// it after verifying the ECDSA signature. Waits for the app's ack
+// report by default (applied + remaining records); exit code is
+// non-zero when the ack does not arrive in time — the command then
+// stays queued for its 10-minute TTL. Secret values are never printed.
 import { setPayload } from "@myu-alarm/shared";
 
-import { intArg, newNonce, parseArgs, postAdmin, signPayload } from "./common.ts";
+import {
+  ackWaitSec,
+  intArg,
+  newNonce,
+  parseArgs,
+  postAdminAndWaitAck,
+  signPayload,
+} from "./common.ts";
 
 const USAGE =
-  "Usage: bun tools/send-set.ts <hour> <minute> [--fade 30] [--guard 1] [--window 60] [--inactive 15]";
+  "Usage: bun tools/send-set.ts <hour> <minute> [--fade 30] [--guard 1] [--window 60] [--inactive 15] [--wait 30] [--no-wait]";
 
 const { positionals, options } = parseArgs(
   process.argv.slice(2),
-  { options: ["fade", "guard", "window", "inactive"] },
+  { flags: ["no-wait"], options: ["fade", "guard", "window", "inactive", "wait"] },
   USAGE,
 );
 if (positionals.length !== 2) {
@@ -46,4 +56,5 @@ const body = {
   ts,
   sig,
 };
-await postAdmin("/commands/set", body);
+const acked = await postAdminAndWaitAck("/commands/set", body, nonce, ackWaitSec(options, USAGE));
+if (!acked) process.exit(1);

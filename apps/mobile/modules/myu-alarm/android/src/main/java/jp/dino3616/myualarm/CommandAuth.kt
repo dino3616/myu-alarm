@@ -20,6 +20,7 @@ import java.security.spec.X509EncodedKeySpec
  *   set:<hour>:<minute>:<fade>:<guard>:<window>:<inactive>:<nonce>:<ts>
  *   delete|disable:<hour>:<minute>:<nonce>:<ts>
  *   stop:<session>:<nonce>:<ts>
+ *   confirm-awake:<nonce>:<ts>
  * Signature: DER ECDSA over SHA-256, base64url.
  */
 object CommandAuth {

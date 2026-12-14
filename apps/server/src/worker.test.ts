@@ -239,6 +239,98 @@ describe("worker", () => {
     expect(res.status).toBe(204);
     expect(map.get("session:ABC234")).toBeUndefined();
   });
+  test("confirm-awake queues without a time target, extras stripped", async () => {
+    const { env } = setup();
+    const posted = await worker.fetch(
+      req("/commands/set", {
+        method: "POST",
+        token: ADMIN,
+        body: { type: "confirm-awake", nonce: "ca-1", ts: 123, sig: "e".repeat(96), hour: 5, evil: 1 },
+      }),
+      env,
+    );
+    expect(posted.status).toBe(200);
+    const got = await worker.fetch(req("/commands/set?wait=0", { token: DEVICE }), env);
+    expect(await got.json()).toEqual({
+      type: "confirm-awake",
+      nonce: "ca-1",
+      ts: 123,
+      sig: "e".repeat(96),
+    });
+  });
+
+  test("ack report (applied 0 + remaining) is readable by admin only", async () => {
+    const { env } = setup();
+    // Regression 2026-12-14: delete during a guard re-ring applied to
+    // 0 records, but the old nonce-only ack looked like success.
+    await worker.fetch(
+      req("/commands/set", {
+        method: "POST",
+        token: ADMIN,
+        body: { type: "delete", hour: 5, minute: 0, nonce: "del-1", ts: 123, sig: "f".repeat(96) },
+      }),
+      env,
+    );
+    const pending = await worker.fetch(req("/commands/ack/del-1?wait=0", { token: ADMIN }), env);
+    expect(pending.status).toBe(404);
+    expect(await pending.json()).toEqual({ ok: false, status: "pending", nonce: "del-1" });
+
+    const remaining = [
+      { hour: 5, minute: 0, state: "ringing", enabled: true, guardOrigin: true },
+      { hour: 6, minute: 0, state: "waiting", enabled: true, guardOrigin: false },
+    ];
+    const acked = await worker.fetch(
+      req("/commands/set/ack", {
+        method: "POST",
+        token: DEVICE,
+        body: { nonce: "del-1", applied: 0, remaining },
+      }),
+      env,
+    );
+    expect(acked.status).toBe(200);
+
+    const report = await worker.fetch(req("/commands/ack/del-1?wait=0", { token: ADMIN }), env);
+    expect(report.status).toBe(200);
+    const body = (await report.json()) as Record<string, unknown>;
+    expect(body.ok).toBe(true);
+    expect(body.status).toBe("acked");
+    expect(body.applied).toBe(0);
+    expect(body.remaining).toEqual(remaining);
+
+    // The device token must not read ack reports (admin route).
+    const wrongRole = await worker.fetch(req("/commands/ack/del-1?wait=0", { token: DEVICE }), env);
+    expect(wrongRole.status).toBe(401);
+  });
+
+  test("stop ack report is stored under the command nonce", async () => {
+    const { env } = setup();
+    const session = "ABC234";
+    await worker.fetch(
+      req(`/sessions/${session}/stop`, {
+        method: "POST",
+        token: ADMIN,
+        body: { nonce: "stop-ack-1", ts: 123, sig: "s".repeat(96) },
+      }),
+      env,
+    );
+    await worker.fetch(
+      req(`/sessions/${session}/ack`, {
+        method: "POST",
+        token: DEVICE,
+        body: {
+          nonce: "stop-ack-1",
+          applied: 1,
+          remaining: [{ hour: 5, minute: 0, state: "guarding", enabled: true, guardOrigin: false }],
+        },
+      }),
+      env,
+    );
+    const report = await worker.fetch(req("/commands/ack/stop-ack-1?wait=0", { token: ADMIN }), env);
+    expect(report.status).toBe(200);
+    const body = (await report.json()) as Record<string, unknown>;
+    expect(body.applied).toBe(1);
+  });
+
   test("rate limiter binding caps floods with 429", async () => {
     const { env } = setup();
     env.RATE_LIMITER = {

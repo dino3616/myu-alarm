@@ -119,12 +119,24 @@ apps/mobile/metro.config.ts             Metro（ネイティブバンドル）
 - サーバー: `apps/server/src/local-server.ts`（Node標準ライブラリのみ、localhost:8787）
   - `POST /sessions/:id/stop`（管理トークン）: 署名付き停止コマンド登録
   - `GET /sessions/:id/command?wait=25`（デバイストークン）: 鳴動中ロングポーリング
-  - `POST /commands/set`（管理トークン）: ECDSA署名付きセットコマンド登録
+  - `POST /commands/set`（管理トークン）: ECDSA署名付きコマンド登録
+    （set / delete / disable / confirm-awake）
   - `GET /commands/set?wait=25&since=<nonce>`（デバイストークン）: 常駐ポーリング
-  - ack エンドポイントあり。コマンドはECDSA署名で検証されるため、URLが漏れても
+  - `GET /commands/ack/:nonce?wait=25`（管理トークン）: アプリの ack 報告
+    （applied=実際に変更したレコード数、remaining=残りレコード一覧）の読み戻し
+  - コマンドはECDSA署名で検証されるため、URLが漏れても
     第三者はセットも停止もできない（秘密鍵はみゅのマシンだけ）
-- みゅ側: `apps/server/tools/send-stop.ts <session>` / `apps/server/tools/send-set.ts <hour> <minute>`（追加）/
-  `apps/server/tools/send-delete.ts <hour> <minute> [--disable]`（削除/無効化）
+- みゅ側: `apps/server/tools/send-stop.ts <session>`（証明停止）/
+  `apps/server/tools/send-set.ts <hour> <minute>`（追加）/
+  `apps/server/tools/send-delete.ts <hour> <minute> [--disable]`（削除/無効化。
+  鳴動中は対象外）/
+  `apps/server/tools/send-confirm-awake.ts`（起床確定: 二度寝監視と
+  ガード由来の再鳴動だけを終わらせる。通常の鳴動・待機は触らない）
+- CLI は既定で ack 報告を最大30秒待ち、applied と remaining を表示する。
+  届かなければ pending と表示して非ゼロ終了する（`--no-wait` で省略可）。
+  「キューに入った」だけでは適用されたと言わない（2026-12-14 の
+  ガード再鳴動で、0件適用の削除を成功と誤認した反省。
+  `docs/adr-0003-guard-remote-exit.md`）
 - コマンドはサーバー側でキュー化される（単一スロットではない）。2:00と2:30を
   続けて送っても両方届き、アプリは適用後に即再ポーリングして消化する
 - アプリ側: 鳴動中は AlarmService が停止コマンドをロングポーリング。
